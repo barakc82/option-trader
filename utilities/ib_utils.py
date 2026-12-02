@@ -28,7 +28,14 @@ def get_open_sell_order_expiration_time():
         return OPEN_SELL_ORDER_AFTER_HOURS_EXPIRATION_TIME
     return OPEN_SELL_ORDER_GENERAL_EXPIRATION_TIME
 
-req_id_to_comment = {}
+@dataclass
+class OrderData:
+    """What we know about an order we submitted, beyond what IB keeps for it."""
+    comment: str = ''
+    is_ml_order_enabler: bool = False
+
+
+order_id_to_order_data: dict[int, OrderData] = {}
 
 
 @dataclass

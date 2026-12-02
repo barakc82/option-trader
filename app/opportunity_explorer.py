@@ -385,7 +385,7 @@ class OpportunityExplorer:
 
         if result.success:
             comment = f"Delta: {delta:.3f}, target delta: {target_delta:.3f}"
-            req_id_to_comment[result.trade.order.orderId] = comment
+            order_id_to_order_data[result.trade.order.orderId] = OrderData(comment=comment)
             logger.info(f"Submitted sell option of {get_option_name(option)}, order ID: {result.trade.order.orderId}, "
                         f"target delta: {target_delta:.3f}")
             if self.price_levels_manager.is_last_option_ml_derived[option.right]:
@@ -626,7 +626,7 @@ class OpportunityExplorer:
                 f"Buying {required_number_of_units} units of {get_option_name(available_cheap_call_option)} would relax the required initial margin")
             trade = self.trading_bot.buy_low_cost(available_cheap_call_option, required_number_of_units)
             comment = f"Margin Reduction of {round(abs(initial_margin_change))}"
-            req_id_to_comment[trade.order.orderId] = comment
+            order_id_to_order_data[trade.order.orderId] = OrderData(comment=comment)
             self.can_submit_orders = True
             self.max_loss_calculator.notify_spread_usage('C')
             return SUCCESS
@@ -694,7 +694,7 @@ class OpportunityExplorer:
                 f"Buying {required_number_of_units} units of {get_option_name(available_cheap_put_option)} would relax the required initial margin")
             trade = self.trading_bot.buy_low_cost(available_cheap_put_option, required_number_of_units)
             comment = f"Margin Reduction of {round(abs(initial_margin_change))}"
-            req_id_to_comment[trade.order.orderId] = comment
+            order_id_to_order_data[trade.order.orderId] = OrderData(comment=comment)
             self.can_submit_orders = True
             return SUCCESS
 
@@ -723,7 +723,7 @@ class OpportunityExplorer:
                     f"which is enough to cover for the missing sum of {missing_sum}, going to buy it as part of margin lock resolution")
         trade = self.trading_bot.buy_low_cost(candidate_option, quantity=1, limit=0.1)
         comment = f"Margin lock resolution"
-        req_id_to_comment[trade.order.orderId] = comment
+        order_id_to_order_data[trade.order.orderId] = OrderData(comment=comment)
 
     def notify_margin_lock_resolution_attempted(self):
         self.last_margin_lock_resolution_attempt_time = time.time()

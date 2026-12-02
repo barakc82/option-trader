@@ -296,12 +296,12 @@ class PositionsManager:
 
                 quantity = abs(position.position)
                 slots_limit = self.get_available_ml_slots_count(right)
-                if  slots_limit > 0 and is_price_level_ml_derived:
+                if slots_limit > 0 and is_price_level_ml_derived:
                     quantity = min(slots_limit, quantity)
                 logger.info(
                     f"Submitting a buy trade for position of {get_option_name(position.contract)}, quantity: {quantity}, bid is {bid}, current price level is {current_price_level}")
                 close_position_trade = await self.trading_bot.close_short_option(option, quantity, limit=0.05)
-                req_id_to_comment[close_position_trade.order.orderId] = "Position buyback"
+                order_id_to_order_data[close_position_trade.order.orderId] = OrderData(comment="Position buyback", is_ml_order_enabler=True)
                 if is_price_level_ml_derived:
                     logger.info(f"Following the availability of ML slots, no need to close more positions in this session, "
                                 f"because an attempt to close a position was already made")
@@ -361,7 +361,7 @@ class PositionsManager:
             logger.error(f"Could not find position initial state entry for order ID {trade.order.orderId}, here is what we have:")
             for order_id, entry in self.trading_bot.req_id_to_order_metadata.items():
                 logger.info(f"Order ID {order_id} ==> {entry}")
-        if trade.order.orderId in req_id_to_comment and "Margin" in req_id_to_comment[trade.order.orderId]:
+        if trade.order.orderId in order_id_to_order_data and "Margin" in order_id_to_order_data[trade.order.orderId].comment:
             opportunity_explorer = OpportunityExplorer()
             opportunity_explorer.notify_margin_lock_resolution_attempted()
 

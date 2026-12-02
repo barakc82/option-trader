@@ -12,7 +12,7 @@ from dataclasses import asdict
 from datetime import datetime
 from statistics import mean
 
-from utilities.ib_utils import req_id_to_comment, interpolate_es_price, get_es_option_name, calculate_distance_to_stop
+from utilities.ib_utils import order_id_to_order_data, OrderData, interpolate_es_price, get_es_option_name, calculate_distance_to_stop
 from utilities.utils import *
 
 from .account_data import AccountData
@@ -336,7 +336,7 @@ class StateUpdater:
         has_expired_fill = False
         for f in fills:
             if f.contract.secType != 'OPT': continue
-            comment = 'Liquidation' if f.execution.liquidation == 1 else req_id_to_comment.get(f.execution.orderId, '')
+            comment = 'Liquidation' if f.execution.liquidation == 1 else order_id_to_order_data.get(f.execution.orderId, OrderData()).comment
             state_fills.append({
                 'action': f.execution.side, 'right': f.contract.right, 'strike': f.contract.strike,
                 'quantity': f.execution.shares, 'price': f.execution.price,

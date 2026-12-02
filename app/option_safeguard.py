@@ -258,7 +258,7 @@ class OptionSafeguard:
             f"Trying to close risky position {get_option_name(option)} at limit of {required_limit_price:.2f}, replacing current limit of {current_limit_price}")
 
         self.last_modification_times[high_limit_buy_trade.order.orderId] = time.time()
-        req_id_to_comment[high_limit_buy_trade.order.orderId] = f"Limit order: {current_limit_price}"
+        order_id_to_order_data[high_limit_buy_trade.order.orderId] = OrderData(comment=f"Limit order: {current_limit_price}")
 
         await self.trading_bot.modify_limit_order(high_limit_buy_trade, required_limit_price)
 
