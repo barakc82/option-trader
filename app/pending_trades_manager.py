@@ -138,6 +138,7 @@ class PendingTradesManager:
                     f"Cancelling sell of {get_option_name(trade_to_cancel.contract)} because if all the trades get filled they will lead to exposure fee")
                 self.trading_bot.cancel_trade(open_sell_trade)
 
+        '''
         logger.info("Checking for collective excessive sell trades leading to negative excess liquidity")
         for right in ('C', 'P'):
             right_sell_trades = [trade for trade in open_sell_trades if trade.contract.right == right]
@@ -156,6 +157,7 @@ class PendingTradesManager:
                             f"sell trades get filled the excess liquidity will be negative "
                             f"({new_excess_liquidity:.2f})")
                 self.trading_bot.cancel_trade(extreme_trade)
+        '''
 
         logger.info("Checking for excessive buy-limit trades")
         buy_limit_trades = [trade for trade in open_trades if
@@ -177,11 +179,12 @@ class PendingTradesManager:
             if corresponding_position and order_limit == 0.05:
                 position_quantity = abs(corresponding_position.position)
                 if (position_quantity != buy_limit_trade.remaining() and
-                        not (PriceLevelsManager().is_last_option_ml_derived[option.right] and buy_limit_trade.remaining() != available_ml_slots_count[option.right])):
+                        not (PriceLevelsManager().is_last_option_ml_derived[option.right] and buy_limit_trade.remaining() == available_ml_slots_count[option.right])):
                     logger.info(f"Cancelling {get_option_name(option)} because the position has {position_quantity} units "
                                     f"while there are {buy_limit_trade.remaining()} remaining units in the trade")
-                    logger.info(
-                        f"barak: is last option ml derived: {PriceLevelsManager().is_last_option_ml_derived[option.right]}, available_ml_slots_count: {available_ml_slots_count[option.right]}")
+                    if PriceLevelsManager().is_last_option_ml_derived[option.right]:
+                        logger.info(
+                            f"The last option for sell is ml derived and available_ml_slots_count: {available_ml_slots_count[option.right]}")
                     self.trading_bot.cancel_trade(buy_limit_trade)
                 elif price_level < MINIMAL_SELL_PRICE_TO_CLOSE_POSITION and time_passed_since_submission > POSITION_BUYBACK_ORDER_EXPIRATION_TIME:
                     logger.info(f"Cancelling {get_option_name(option)} because it has the current price level for "

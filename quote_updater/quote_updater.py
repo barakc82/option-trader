@@ -96,6 +96,7 @@ def update_google_leverage_sheet_sync(leverage_worksheet, changed_quotes):
 def setup_subscriptions(ib, contracts):
     ib.qualifyContracts(*contracts)
     for contract in contracts:
+        print(f"Requesting market data for {contract.symbol}")
         ib.reqMktData(contract, '', False, False)
     ib.pendingTickersEvent += on_pending_tickers
 

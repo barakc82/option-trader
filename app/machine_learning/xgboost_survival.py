@@ -1,4 +1,4 @@
-"""XGBoost as an eighth survival method, alongside logistic_survival.py's
+"""XGBoost as a ninth survival method, alongside logistic_survival.py's
 seventh.
 
 Same reason logistic needs the k-grid replication trick applies here

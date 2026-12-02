@@ -1,6 +1,25 @@
 OPTION TRADER - OVERVIEW
 =======================
 
+Contents
+  1. What the app does
+  2. How training data is collected
+  3. Machine learning: predicting the probability of not hitting the stop loss
+     3.1 The question and why it is hard
+     3.2 The data set
+     3.3 The road so far: how the model search evolved
+     3.4 The nine candidate methods
+     3.5 Scoring: what "best" means
+     3.6 Cross-validation
+     3.7 Feature selection
+     3.8 Choosing the winner: the one-standard-error rule
+     3.9 Final fit, comparison with the stored model, deployment
+     3.10 Diagnostics and plots
+     3.11 Open questions and known weak spots
+  4. Checking the model in production, and calibrating it
+  5. Where things live
+
+
 1. WHAT THE APP DOES
 --------------------
 Option Trader is an automated seller of far out-of-the-money SPX index
@@ -12,21 +31,26 @@ limiting the loss on the ones that don't.
 The app (app/main.py) runs several supervised asyncio tasks side by side;
 each is restarted automatically if it crashes or the IB connection drops:
 
-  - ConnectionManager   Keeps the connection to IB Gateway alive.
-  - OptionTrader        The main trading loop. While the market is open it
-                        asks OpportunityExplorer to look for something to
-                        sell, and PositionsManager to manage what is held.
-  - OptionSafeguard     Watches every short position's price and closes it
-                        with a buy order once it reaches its stop loss.
-  - SubscriptionManager Maintains streaming market-data subscriptions
-                        (SPX options and their ES futures-option
-                        counterparts, used to sanity-check SPX quotes).
-  - StateUpdater        Builds a snapshot of the account and positions,
-                        caches it locally and posts it to the web dashboard
-                        (frontend/).
-  - OptionSampler       Collects training data (see section 2).
+  - ConnectionManager    Keeps the connection to IB Gateway alive.
+  - OptionTrader         The main trading loop. While the market is open it
+                         asks OpportunityExplorer to look for something to
+                         sell, and PositionsManager to manage what is held.
+  - OptionSafeguard      Watches every short position's price and closes it
+                         with a buy order once it reaches its stop loss.
+  - SubscriptionManager  Maintains streaming market-data subscriptions
+                         (SPX options and their ES futures-option
+                         counterparts, used to sanity-check SPX quotes).
+  - StateUpdater         Builds a snapshot of the account and positions,
+                         caches it locally and posts it to the web dashboard
+                         (frontend/). The option market price level of each
+                         right is shown with an " (ML)" suffix when it came
+                         from the machine-learning path.
+  - OptionSampler        Collects training data (section 2).
   - PredictionsEvaluator Checks, after each expiration, how well the model's
-                        predictions held up (see section 4).
+                         predictions held up, and feeds the result back into
+                         the probability calibration (section 4).
+  - PendingTradesManager Cancels or keeps open buy/sell orders that are no
+                         longer consistent with positions and price levels.
 
 How a sale is decided (OpportunityExplorer + StrikeFinder):
   1. Max loss per option (MaxLossCalculator): how much the account is
@@ -51,15 +75,22 @@ How a sale is decided (OpportunityExplorer + StrikeFinder):
 Expected profit of a candidate (utilities/ib_utils.py):
     expected_profit = p * sell_price - (1 - p) * max_loss_per_option
 where p is the model's probability that the option's ask never reaches
-the stop loss before expiration.
+the stop loss before expiration. Only candidates with a positive expected
+profit are considered.
+
+OpportunityExplorer keeps, per right, the last "price level" (the price an
+option of that right can currently be sold for) and whether that level came
+from the ML path. PositionsManager uses it to decide which held positions
+are worth buying back at 0.05 to free margin: calls are visited from the
+highest strike down, puts from the lowest strike up.
 
 Runtime settings are read from config/option_trader_config.json and can be
 changed without restarting (e.g. should_monitor_only, number of daily
 samples, ML slot counts, max deltas).
 
 
-2. HOW DATA ITEMS ARE COLLECTED
--------------------------------
+2. HOW TRAINING DATA IS COLLECTED
+---------------------------------
 Every training row describes one option at the moment it was (or could
 have been) sold, plus what then happened to it. In code a row starts life
 as a PositionInitialState (utilities/ib_utils.py).
@@ -100,103 +131,384 @@ cache/close_events.csv inside the container (PositionsManager._log_close_event)
 and removed from memory. Rows waiting for their expiration are kept in the
 cached state file so they survive restarts.
 
-Getting the data for training (docker/update_model.ps1, step 1):
-docker/fetch_options_data.ps1 copies cache/close_events.csv from the
-container on the cloud VM to machine_learning/data/options_data.csv on the
-local machine.
+Getting the data for training: docker/fetch_options_data.ps1 copies
+cache/close_events.csv from the container on the cloud VM to
+machine_learning/data/options_data.csv on the local machine.
 
 
-3. MACHINE LEARNING STEPS
--------------------------
-Goal: for an option about to be sold, estimate
+3. MACHINE LEARNING: PREDICTING THE PROBABILITY OF NOT HITTING THE STOP LOSS
+-----------------------------------------------------------------------------
+
+3.1 The question and why it is hard
+-----------------------------------
+For an option about to be sold, at a given stop loss, estimate
+
     P(survive) = P(max_ask < stop_loss)
-i.e. the probability that the ask never crosses the stop loss before
-expiration (the stop is never hit). One model is selected and trained
-separately for calls and for puts.
+
+i.e. the probability that the ask stays strictly below the stop for the
+whole life of the trade. A tie counts as a hit (survival_scoring.
+is_stop_loss_hit: max_ask >= stop_loss; compute_survival_label is its
+complement, and is the single definition of the label every method is
+scored against). One model is selected and trained separately for calls
+and for puts.
+
+This number drives real money: it is the p in the expected-profit formula
+of section 1, so it decides which strike the ML path sells. An error of a
+few percentage points matters, because the trades live at the far end of
+the distribution: p is typically 0.6-0.99, the gain is a small premium and
+the loss is a stop loss many times larger. Being over-confident at 0.95
+when the truth is 0.90 can flip the sign of the expected profit.
+
+What makes it hard:
+  - Stop-loss hits are rare, and they cluster: on a day with a sharp SPX
+    move many options of the same right hit their stops together, and on
+    a calm day none do. So the effective number of independent events is
+    the number of *days with a hit*, which is far smaller than the number
+    of rows.
+  - Rows of the same day are strongly correlated (same underlying path),
+    so naive cross-validation would leak information between them.
+  - The stop is not fixed: every row has its own stop distance, and the
+    model has to answer for whatever stop the trade is placed at.
+  - The data keeps growing day by day, so the selected model can change
+    from one run to the next.
+
+The approach has been empirical: try many model families and feature
+subsets, score each honestly out of sample, and pick the simplest one that
+is not measurably worse than the best. The rest of this section describes
+that search as it stands, and how it got here.
 
 Run with docker/update_model.ps1 (fetch data -> select model -> install),
-or directly: python -m app.machine_learning.select_probability_model
+or directly from the repo root:
+    .venv/Scripts/python.exe -m app.machine_learning.select_probability_model
+Options: --score-method {weighted_logloss (default), logloss, rss}
+         --fold-strategy {stratified (default), group}
+Everything is logged both to the console and to logs/model_selection.log
+(overwritten on each run, with timestamps).
 
-Step 1 - Pre-processing (pre_processing.py, select_probability_model.py)
-  - Adds max_delta = the largest of the four delta readings.
-  - Splits rows by right (C / P).
-  - Drops rows with missing features, and rows with max_ask <= 0 or
-    estimated_sell_price <= 0 (log-based transforms need positive values).
-  - Label: survived = 1 if max_ask < stop_loss, else 0
-    (survival_scoring.compute_survival_label).
+3.2 The data set
+----------------
+Pre-processing (app/machine_learning/pre_processing.py), run at the start
+of every selection:
+  - Adds max_delta = the largest of the four delta readings
+    (bid/ask/last/model).
+  - Adds stop_loss_hit_on_previous_day: 1 if the previous trading day
+    present in the data (either right) had at least one stop-loss hit,
+    else 0. Recomputed every run, since a newly appended day changes the
+    next day's value. This is the one feature that describes the market
+    regime rather than the option itself.
+  - Writes the added columns back to options_data.csv when they changed.
+Then, per right, rows with missing features are dropped, as are rows with
+max_ask <= 0 or estimated_sell_price <= 0 (the log transforms need
+positive values).
 
-Step 2 - Candidate model families (eight in total)
-  a) Regression + residual distribution (six combinations):
-     A linear regression predicts max_ask under one of three target
-     transforms (probability_transforms.py):
-        raw        max_ask
-        log        log(max_ask)
-        log_ratio  log(max_ask / estimated_sell_price)
-     The prediction becomes a probability through a residual distribution
-     fitted to the training residuals: "normal" or "empirical"
-     (Laplace-smoothed). P(survive) = P(prediction + residual < stop).
-  b) Logistic regression (logistic_survival.py):
-     Predicts P(survive) directly. The stop distance enters as the feature
-     log_k = log(stop / sell_price), always included. To teach the model
-     how survival changes with the stop, every trade is replicated on a
-     fixed grid of 15 k values (1.25 to 8.0, log spaced), each replicate
-     labelled max_ask < k * sell_price and weighted 1/15. Fitted in two
-     stages: log_k alone without penalty to fix its slope, then the other
-     (standardised) features with L2 regularisation and log_k's
-     contribution held fixed as an offset. A fit whose log_k coefficient is
-     not positive (a further stop must not lower survival) is rejected.
-  c) XGBoost classifier (xgboost_survival.py):
-     Same k-grid replication and log_k feature as logistic; a monotone
-     constraint on log_k enforces "further stop => not less likely to
-     survive". The L2 strength (reg_lambda) is searched alongside features.
+Candidate features (regress_max_ask.CANDIDATE_FEATURE_COLUMNS):
+  estimated_sell_price, bid_delta, ask_delta, last_delta, model_delta,
+  max_delta, gamma, vega, theta, minutes_to_expiration, atm_iv,
+  contract_iv, distance_to_strike_pct, stop_loss_hit_on_previous_day.
+The stop itself is not one of these features: each method brings the stop
+in its own way (3.4).
 
-Step 3 - Feature selection and scoring (best_subset.py)
-  - Candidate features: estimated_sell_price, the four deltas, max_delta,
-    gamma, vega, theta, minutes_to_expiration, atm_iv, contract_iv,
-    distance_to_strike_pct.
-  - Best-subset search: subsets are tried in increasing size; the search
-    stops when 4 consecutive sizes bring no improvement, or when the time
-    budget (SEARCH_TIME_BUDGET_SEC) runs out.
-  - Every candidate is scored by 5-fold GroupKFold cross-validation
-    grouped by expiration date, so all rows of one trading day are always
-    on the same side of the split (no leakage between same-day rows).
-    Logistic/XGBoost fit on the grid replicates but are always scored on
-    one row per trade at its real stop.
-  - Score (default): weighted log loss of the out-of-fold P(survive), each
-    row weighted by stop_loss - estimated_sell_price, so trades with more
-    money at risk count more. Alternatives: plain log loss, or "rss".
+3.3 The road so far: how the model search evolved
+-------------------------------------------------
+  1. Regression on max_ask (regress_max_ask.py, the original script).
+     A linear regression predicted max_ask in dollars, and the stop was
+     compared to the prediction. Candidates were judged by squared error
+     ("rss"). Two problems: least squares on raw dollars rewards the raw
+     target by construction, so transforms could not be compared fairly;
+     and a point prediction says nothing about *how likely* the ask is to
+     cross a given stop, which is what the expected profit needs.
+  2. Target transforms + residual distributions. The regression target
+     became one of raw / log / log_ratio, and the point prediction was
+     turned into a probability with a distribution fitted to the training
+     residuals (normal or empirical). Now every candidate answers the same
+     question, P(survive), and can be scored by log loss on it, which is
+     directly comparable across transforms.
+  3. Logistic regression on a stop grid. Instead of going through a
+     regression on max_ask, predict P(survive) directly, with the stop as
+     a feature. Requires replicating each trade over a grid of stops
+     (3.4 b).
+  4. XGBoost on the same stop grid, to allow non-linear effects and
+     interactions, with a monotone constraint so a further stop can never
+     lower the survival probability.
+  5. k-nearest neighbours: P(survive) is the share of the most similar past
+     trades that would have survived at this trade's stop multiple. No
+     parametric assumption at all.
+  6. Weighted log loss: the score can weight trades by a
+     minutes-to-expiration multiplier, to stress the times of day the bot
+     actually trades at.
+  7. Overfitting controls, after the winner kept jumping between runs:
+     - feature-count cap tied to the number of days with a stop-loss hit;
+     - stratified group folds, so every fold has a similar share of hits;
+     - the same folds shared by every method, so their scores are
+       directly comparable;
+     - the one-standard-error rule: among all candidates statistically
+       tied with the best one, take the one with the fewest features.
+  8. Monitoring in production and a calibration correction derived from
+     the realised survival rates (section 4).
 
-Step 4 - Choosing the winner (select_probability_model.py)
-  - All candidates of all families are pooled and the lowest score wins.
-  - A standard error is computed from the winner's per-fold scores, and
-    the report states how many other candidates are within one standard
-    error (many = the winner is not clearly better than the rest).
+The old regress_max_ask.py is no longer the selection entry point; it
+remains as the home of shared constants (CSV path, feature list, CV
+settings, target and group columns).
 
-Step 5 - Final fit and deployment
-  - The winning (family, feature subset, distribution / regularisation) is
-    refitted on all rows of that right.
-  - Calls and puts models are saved together as
-    machine_learning/model/best_probability_model.pkl.
+3.4 The nine candidate methods
+------------------------------
+a) Regression + residual distribution - six combinations
+   (best_subset.search_best_subset_with_distribution, probability_transforms.py)
+   A linear regression predicts max_ask under one of three target
+   transforms:
+       raw        max_ask
+       log        log(max_ask)
+       log_ratio  log(max_ask / estimated_sell_price)
+   The prediction is turned into a probability through a residual
+   distribution fitted to the training residuals of that fold:
+       normal     Gaussian with the residuals' standard deviation
+       empirical  the residuals themselves, Laplace-smoothed
+   P(survive) = P(prediction + residual < transformed stop).
+   The regression is fitted once per fold and feature subset; both
+   distributions are derived from the same residuals, so the distribution
+   axis costs almost nothing.
+
+b) Logistic regression (logistic_survival.py)
+   Predicts P(survive) directly. The stop enters as the feature
+   log_k = log(stop / sell_price), always included and never a candidate
+   for removal. To teach the model how survival changes with the stop,
+   every trade is replicated on a fixed grid of 15 stop multiples k
+   (1.25 to 8.0, log-spaced); each replicate is labelled
+   max_ask < k * sell_price and weighted 1/15. Fitted in two stages: log_k
+   alone, to fix its slope, then the other (standardised) features with
+   log_k's contribution held fixed as an offset. A fit whose log_k
+   coefficient is not positive (a further stop must not lower survival) is
+   rejected. The regularisation strength C is a searched axis; the grid is
+   currently [inf], i.e. unpenalised.
+   Training is on the grid replicates, but scoring is always on one row per
+   trade at its real stop, so it is comparable with every other method.
+
+c) XGBoost classifier (xgboost_survival.py)
+   Same stop-grid replication and log_k feature as logistic (the code is
+   shared). A monotone constraint on log_k makes it impossible for the
+   trees to learn "further stop => lower survival". Small trees (100
+   rounds, depth 3) because it is refitted for every subset and fold. The
+   L2 penalty reg_lambda is searched over [0.0001, 0.001, 0.01, 0.1].
+
+d) k-nearest neighbours (knn_survival.py)
+   For each past trade keep R = max_ask / sell_price. For a new trade with
+   stop multiple k = stop / sell_price, P(survive) is the share of its n
+   nearest past trades whose R stayed below k, Laplace-smoothed:
+   (n_below + 0.5) / (n + 1). Distance is Euclidean on the standardised
+   feature subset. n is searched over [15, 25, 50]. With no features at all
+   every past trade is a neighbour, which gives the unconditional base rate
+   - a useful baseline: anything more complex has to beat it.
+
+3.5 Scoring: what "best" means
+------------------------------
+Every candidate produces out-of-fold P(survive) for every trade, and is
+scored on them (best_subset.SCORE_METHODS):
+  - weighted_logloss (default): log loss of P(survive) against the survival
+    label, each trade weighted by survival_scoring.trade_weight, its
+    minutes-to-expiration multiplier (MINUTES_TO_EXPIRATION_WEIGHT_RANGES;
+    1 outside every range). Probabilities are clipped away from 0 and 1
+    first, so one surprise can't produce an infinite score.
+  - logloss: the same, every trade weighted equally.
+  - rss: the original squared error of the max_ask point prediction,
+    rescored in dollar space so transforms can be compared. Only the six
+    regression combinations take part; no residual distribution is needed.
+Log loss is lower-is-better and is a proper scoring rule: it rewards
+probabilities that are both sharp and honest, which is exactly what the
+expected-profit formula needs.
+
+3.6 Cross-validation
+--------------------
+  - 5 folds (CV_FOLDS), grouped by trading day (expiration): all rows of one
+    day are always on the same side of the split, so same-day correlation
+    cannot leak from training to test.
+  - Stratified by default (StratifiedGroupKFold): days are assigned so each
+    fold gets about the same share of stop-loss-hit rows. With random
+    day assignment (--fold-strategy group, plain GroupKFold), a few bad days
+    landing in one fold inflated the fold-to-fold spread and so the
+    standard error. The fold sizes and hits per fold are logged.
+  - Deterministic: fixed random state (CV_RANDOM_STATE), so two runs on the
+    same data give the same folds.
+  - The folds are built once per right (survival_scoring.make_fold_splits)
+    and passed to every method, so all candidates are scored on identical
+    splits and their scores can be compared pair by pair.
+
+3.7 Feature selection
+---------------------
+Each method runs a best-subset search over the candidate features:
+  - Subsets are tried in increasing size, starting from 0 features.
+  - Size cap (survival_scoring.max_feature_count): at most one feature per
+    STOP_LOSS_HIT_DAYS_PER_FEATURE = 10 trading days that had a stop-loss
+    hit (an "events per variable" rule, counting days rather than rows
+    because hits on one day are not independent). With few such days,
+    large subsets would just memorise them.
+  - Early stop: the search ends once MAX_STALE_SIZES = 4 consecutive sizes
+    bring no improvement, or when the time budget
+    (SEARCH_TIME_BUDGET_SEC = 2 hours per method) runs out.
+  - Every evaluated combination (subset x distribution / C / reg_lambda /
+    n_neighbors) is kept, not just each method's best; all of them go into
+    one pool for the final choice.
+
+3.8 Choosing the winner: the one-standard-error rule
+----------------------------------------------------
+(best_subset.select_one_se_fewest_features)
+  1. The best-scoring candidate across all methods is found.
+  2. The standard error of its score is computed from its per-fold scores.
+  3. Every candidate scoring within best + 1 SE is treated as statistically
+     tied with it.
+  4. Among those, the one with the fewest features wins; ties go to the
+     better score.
+The log reports how many candidates fall within 1 SE. A small number means
+there is a real winner; a large number means the data cannot tell the
+candidates apart, and the choice among them is mostly a matter of the
+simplicity rule. The same rule is also applied inside each method, to
+report each method's own recommended candidate.
+
+3.9 Final fit, comparison with the stored model, deployment
+-----------------------------------------------------------
+  - The winning configuration (method, feature subset, distribution /
+    hyperparameter) is refitted on all rows of that right.
+  - It is compared with the model currently stored in
+    machine_learning/model/best_probability_model.pkl, and the log says,
+    per right and again in the summary, one of:
+      "Method CHANGED: <old> -> <new>"
+      "Method unchanged (...), but features/hyperparameter changed"
+      "Model unchanged: ..."
+      "New model: ... (no stored model to compare with)"
+    This makes it visible when the selection is unstable between runs.
+  - Calls and puts models are saved together in
+    machine_learning/model/best_probability_model.pkl, as a
+    {"C": classifier, "P": classifier} dict. Every classifier has the same
+    calling convention, classifier(X_new, stop) -> (probability, ...), so
+    the app does not need to know which method won.
   - docker/install_probability_classifier.ps1 copies the file into the
     container. Predictor (app/predictor.py) reloads it automatically when
-    the file changes, and from then on every probability / expected profit
-    computed by the app uses the new model.
+    the file's modification time changes.
+
+3.10 Diagnostics and plots
+--------------------------
+  - Per method: its best candidate and its own 1-SE recommendation.
+  - Logistic: share of trades whose stop multiple falls outside the k grid
+    (extrapolation), and a consistency check: for a log_ratio regression
+    with normal residuals, 1 / coef(log_k) of the logistic fit should be
+    close to the residual standard deviation. A large gap means one of the
+    two is misspecified.
+  - Dot plot of all candidates' scores, one file per right:
+    machine_learning/data/model_scores_{C,P}.png
+    (utilities/plot_model_scores.py, drawn by the selection run).
+    One column per method; every candidate is a dot coloured by its number
+    of features (the same colour for the same count in every method); the
+    selected model is circled, and a dashed line marks best + 1 SE.
+    Outliers far above the bulk are left off the axis, and their count is
+    given in the title.
+  - Standalone utilities (app/machine_learning/utilities/, run as modules
+    from the repo root):
+      plot_calibration_deciles.py  predicted P(survive) vs actual survival
+                                   rate, by equal-count bins, with 95%
+                                   Wilson intervals, per right. In-sample:
+                                   shows systematic miscalibration, but is
+                                   optimistic for flexible models.
+      plot_max_ask_vs_feature.py   scatter of any two columns, stop-loss
+                                   hits in red and misses in blue, optional
+                                   log-scale y axis.
+
+3.11 Open questions and known weak spots
+----------------------------------------
+  - Sample size. The binding constraint is the number of days with a
+    stop-loss hit, not the number of rows. Until it grows, many candidates
+    stay within 1 SE of each other and the winner can change from run to
+    run; the stored-model comparison and the score plot are there to make
+    this visible.
+  - Minutes-to-expiration weights. Each entry of
+    MINUTES_TO_EXPIRATION_WEIGHT_RANGES is (min inclusive, max exclusive,
+    multiplier), but every entry currently has min > max (e.g.
+    (4400, 4315, 3)), so no trade falls in any range, every weight is 1,
+    and weighted_logloss currently scores the same as logloss.
+  - Calibration feedback. The production calibration (section 4) adjusts
+    the probabilities StrikeFinder acts on, and the evaluation of later
+    days is based on what was logged. Whether the logged probability is the
+    raw or the corrected one decides whether the correction can feed back
+    into itself.
+  - Time windows. The evaluator counts a record as "early trade" if it was
+    made in the early closing window (16:00-16:15 New York) or in the
+    overnight early-trade window (20:15-22:15 New York); the predictor
+    applies the early-trade correction only in the closing window.
+  - Unpenalised logistic regression (C grid = [inf]); penalised values are
+    ready in the code but commented out.
 
 
-4. CHECKING THE MODEL IN PRODUCTION
------------------------------------
-While scanning for candidates, StrikeFinder logs the best expected-profit
-option to cache/predictions_<expiry>.csv (time, strike, right, sell price,
-stop loss, predicted probability, expected profit). After that expiration's
-session closes, PredictionsEvaluator fetches each option's minute bars
-from its record time to expiration, checks whether the stop was hit, and
-computes the realized profit. It writes (tab-separated, in cache/):
-  - prediction_averages.csv: average expected vs. realized profit per day.
-  - probability_buckets.csv: per probability bucket (0.65-0.70, ...,
-    0.95-1.00) how many records fell in it and the fraction that did not
-    hit the stop - i.e. whether a predicted 0.90 really survives ~90% of
-    the time.
-  - aggregated_probability_buckets.csv: the same rates pooled over all
-    days so far, one row per day.
-  - early_closing_* versions of the bucket files, restricted to records
-    made during the early-closing window (16:00-16:15 New York time).
+4. CHECKING THE MODEL IN PRODUCTION, AND CALIBRATING IT
+-------------------------------------------------------
+Logging predictions: while scanning for candidates, StrikeFinder finds the
+best expected-profit option in the scanned block (delta up to 9x the target
+delta) and logs it to cache/prediction_evaluation/predictions_<expiry>.csv
+(time, strike, right, sell price, stop loss, predicted probability,
+expected profit).
+
+Evaluation (PredictionsEvaluator, every 5 minutes): once an expiration's
+session has closed, it fetches each logged option's minute bars from its
+record time to expiration, checks whether the stop was hit, computes the
+realised profit, and writes (tab-separated, under
+cache/prediction_evaluation/):
+  - prediction_averages.csv: average expected vs realised profit per day.
+  - percentage_buckets/<window>/probability_buckets.csv: per probability
+    bucket (60-70%, 70-80%, 80-90%, 90-100%), how many records fell in it
+    and the fraction that did not hit the stop - i.e. whether a predicted
+    0.90 really survives about 90% of the time.
+  - percentage_buckets/<window>/aggregated_probability_buckets.csv: the same
+    rates pooled over all days so far, one row per day.
+  - quantiles/<window>/histogram.csv: a fine histogram of predicted
+    probabilities (0.01% bins) with survival counts, pooled over all days.
+  - quantiles/<window>/quantiles_3.csv and quantiles_4.csv: the histogram
+    split into 3 and into 4 equal-count groups, one row per group per day,
+    comparing mean predicted probability with the realised survival rate.
+The <window> is the time the record was made:
+    all               every record
+    early_trade       16:00-16:15 New York (early closing window), or
+                      20:15-22:15 New York (overnight early trade)
+    very_early_trade  16:00-16:05 New York
+
+Calibration (Predictor):
+  - At start, and again whenever PredictionsEvaluator has processed new
+    files, the Predictor reads the last row of each window's aggregated
+    buckets file.
+  - For each bucket whose realised survival rate fell below the bucket's
+    lower edge (e.g. the 90-100% bucket survived only 85% of the time), it
+    stores a correction: the bucket's centre minus the realised rate
+    (0.95 - 0.85 = 0.10). Buckets at or above their lower edge, or still
+    empty, get no correction.
+  - When StrikeFinder asks for a probability (should_use_calibration=True),
+    the model's probability has the correction of its bucket subtracted
+    (never below 0). The window is chosen by the current time: the first
+    five minutes of the closing window use the very_early_trade
+    corrections, the rest of the closing window the early_trade ones,
+    otherwise all; a window whose file could not be read falls back to all.
+  - The corrections are kept as a list of (lower, upper, correction), so
+    buckets of unequal width would work too.
+The correction only ever lowers probabilities: it guards against an
+over-confident model, not an under-confident one.
+
+
+5. WHERE THINGS LIVE
+--------------------
+  app/                              the trading app (section 1)
+  app/predictor.py                  loads the model, predicts, calibrates
+  app/predictions_evaluator.py      production evaluation (section 4)
+  app/machine_learning/
+    select_probability_model.py     the selection entry point (section 3)
+    pre_processing.py               derived columns
+    best_subset.py                  scoring methods, regression search,
+                                    1-SE selection
+    survival_scoring.py             survival label, weights, folds,
+                                    feature cap, residual distributions
+    probability_transforms.py       raw / log / log_ratio transforms
+    logistic_survival.py            logistic method
+    xgboost_survival.py             XGBoost method
+    knn_survival.py                 k-nearest-neighbours method
+    regress_max_ask.py              original script; shared constants
+    utilities/                      plots
+  machine_learning/data/            options_data.csv and generated plots
+  machine_learning/model/           best_probability_model.pkl
+  logs/model_selection.log          log of the last selection run
+  docker/update_model.ps1           fetch data -> select -> install
+  config/option_trader_config.json  runtime settings
+  frontend/                         the dashboard (Angular)

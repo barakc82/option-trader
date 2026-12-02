@@ -135,8 +135,8 @@ class StrikeFinder:
 
     def _find_highest_delta_under_target(self, options_block, target_delta, right, net_liquidation_value):
         """Returns the option with the highest delta under target_delta whose sale (one contract,
-        on top of the current short options) would keep the net worth after the worst-case market
-        move non-negative, or None if no option qualifies. All options are assumed to share one
+        on top of the current short options and the pending sell trades of right) would keep the
+        net worth after the worst-case market move non-negative, or None if no option qualifies. All options are assumed to share one
         last trade date; when the net worth check is not required for it (see
         is_net_worth_check_required), the check is skipped."""
         if not options_block:
@@ -151,7 +151,7 @@ class StrikeFinder:
                 return None
 
         fold_after_market_change = FOLD_AFTER_MARKET_RISE if right == 'C' else FOLD_AFTER_MARKET_DROP
-        short_options = self.trading_bot.get_short_options()
+        short_options = self.trading_bot.get_short_options() + self.net_worth_calculator.get_pending_sell_positions(right)
 
         highest_delta_under_target = 0
         best_candidate = None
@@ -177,15 +177,18 @@ class StrikeFinder:
 
         return best_candidate
 
-    def _find_max_expected_profit_option(self, options, right, net_liquidation_value, max_delta=None):
+    def _find_max_expected_profit_option(self, options, right, net_liquidation_value, should_use_calibration,
+                                         max_delta=None):
         """Scans options for the one with the highest expected profit. When max_delta is
         given, options whose highest available delta exceeds it (or that have no delta at
         all) are skipped. When net_liquidation_value is given, options that would leave a
         negative net worth after the worst-case market move (a rise for calls, a drop for
-        puts), counting the current short options plus one contract of the option itself,
+        puts), counting the current short options, the pending sell trades of right (see
+        NetWorthCalculator.get_pending_sell_positions) and one contract of the option itself,
         are skipped as well, unless the options' last trade date doesn't require that check
         (see is_net_worth_check_required; all options are assumed to share one last trade
-        date); when it is None, that check is not made. Returns a SimpleNamespace describing
+        date); when it is None, that check is not made. should_use_calibration is passed on to
+        Predictor.predict_out_of_the_money_probability. Returns a SimpleNamespace describing
         the best option, or None."""
         if not max_delta:
             max_delta = self.max_delta[right]
@@ -201,7 +204,7 @@ class StrikeFinder:
                              f"S&P 500 index value is NaN")
                 return None
         fold_after_market_change = FOLD_AFTER_MARKET_RISE if right == 'C' else FOLD_AFTER_MARKET_DROP
-        short_options = self.trading_bot.get_short_options()
+        short_options = self.trading_bot.get_short_options() + self.net_worth_calculator.get_pending_sell_positions(right)
 
         best = None
         for option in options:
@@ -244,7 +247,7 @@ class StrikeFinder:
                 option, right, estimated_sell_price, stop_loss_per_option,
                 bid_delta, ask_delta, last_delta, model_delta, gamma, vega, theta,
                 minutes_to_expiration, atm_iv, contract_iv, distance_to_strike_pct,
-                should_use_calibration=True
+                should_use_calibration=should_use_calibration
             )
             if out_of_the_money_probability is None:
                 continue
@@ -269,7 +272,8 @@ class StrikeFinder:
         else:
             max_delta_str = f"{best.max_delta:.3f}" if best.max_delta is not None else "n/a"
             logger.info(f"Max expected-profit {right} option among {len(options)} option(s): {get_option_name(best.option)}, "
-                        f"expected profit: {best.expected_profit:.3f}, calibrated probability: {best.probability:.3f}, "
+                        f"expected profit: {best.expected_profit:.3f}, "
+                        f"{'calibrated ' if should_use_calibration else ''}probability: {best.probability:.3f}, "
                         f"estimated sell price: {best.estimated_sell_price:.2f}, max delta: {max_delta_str} "
                         f"(limit {max_delta})")
         return best
@@ -281,7 +285,7 @@ class StrikeFinder:
 
         max_delta = target_delta * 9
         best = self._find_max_expected_profit_option(options, right, net_liquidation_value=None,
-                                                     max_delta=max_delta)
+                                                     should_use_calibration=False, max_delta=max_delta)
         if best is None:
             return
 
@@ -360,7 +364,8 @@ class StrikeFinder:
             self.max_delta[right], right)
         options_block = middle_options_block + edge_options_block
         net_liquidation_value = await self.net_worth_calculator.account_data.get_net_liquidation_value()
-        best = self._find_max_expected_profit_option(options_block, right, net_liquidation_value)
+        best = self._find_max_expected_profit_option(options_block, right, net_liquidation_value,
+                                                     should_use_calibration=True)
         return best.option if best else None
 
     async def _get_low_delta_option(self, options, target_delta, right):

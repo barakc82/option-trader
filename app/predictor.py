@@ -35,9 +35,9 @@ VERY_EARLY_TRADE_WINDOW = "very_early_trade"
 
 
 def _aggregated_path(buckets_csv_path):
-    """PredictionsEvaluator._log_aggregated_buckets writes aggregated_<name> next to each
-    buckets file: one row per results date, with each bucket's pooled not-hit-stop-loss
-    rate under a "<lower>-<upper>%" header."""
+    """The aggregated_<name> file next to each buckets file: one row per results date and
+    right (a right column), with each bucket's pooled not-hit-stop-loss rate of that right
+    under a "<lower>-<upper>%" header."""
     return os.path.join(os.path.dirname(buckets_csv_path), f"aggregated_{os.path.basename(buckets_csv_path)}")
 
 
@@ -46,6 +46,7 @@ AGGREGATED_PROBABILITY_BUCKETS_CSV_PATHS = {
     EARLY_TRADE_WINDOW: _aggregated_path(EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH),
     VERY_EARLY_TRADE_WINDOW: _aggregated_path(VERY_EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH),
 }
+RIGHT_COLUMN = 'right'
 
 
 class Predictor:
@@ -62,9 +63,10 @@ class Predictor:
             self.probability_classifier = None
             self.probability_classifier_mtime = None
             self.limit_adjuster = LimitAdjuster()
-            # {analysis-time window: [(lower, upper, correction)] per probability bucket},
-            # read at start and reloaded after PredictionsEvaluator updates the files. Lists
-            # rather than dicts keyed by bucket so buckets of unequal width work too.
+            # {analysis-time window: {right: [(lower, upper, correction)] per probability
+            # bucket}}, read at start and reloaded after PredictionsEvaluator processes new
+            # files. Lists rather than dicts keyed by bucket so buckets of unequal width work
+            # too.
             self.calibration_corrections = {}
             self._load_probability_classifier()
             self.load_calibration_corrections()
@@ -89,11 +91,12 @@ class Predictor:
             logger.warning(f"Could not load probability classifier: {e}")
 
     def load_calibration_corrections(self):
-        """Loads the corrections of every analysis-time window: all trades, early trades
-        and very early trades. Each comes from the last row of that window's aggregated
-        buckets file, as written by PredictionsEvaluator. Called at start, and again by
-        PredictionsEvaluator after it appends new rows to those files. The new set
-        replaces the old one in a single assignment, so _calibrate never sees a mix."""
+        """Loads the corrections of every analysis-time window (all trades, early trades
+        and very early trades) for each right. Each comes from the last row of that right
+        in that window's aggregated buckets file (AGGREGATED_PROBABILITY_BUCKETS_CSV_PATHS).
+        Called at start, and again by PredictionsEvaluator after it processes new files.
+        The new set replaces the old one in a single assignment, so _calibrate never sees
+        a mix."""
         calibration_corrections = {}
         for window, path in AGGREGATED_PROBABILITY_BUCKETS_CSV_PATHS.items():
             corrections = self._read_calibration_corrections(path)
@@ -103,11 +106,12 @@ class Predictor:
 
     @staticmethod
     def _read_calibration_corrections(path):
-        """[(lower, upper, correction)] per bucket from the last row of path, or None if
-        the file can't be read or has no data rows. For every bucket whose observed
-        survival rate fell below the bucket's lower edge, the correction is how far it
-        fell below the bucket's centre; buckets at or above their lower edge, or still
-        empty, get 0."""
+        """{right: [(lower, upper, correction)] per bucket} from the last row of each right
+        in path (rows are in results date order), or None if the file can't be read or
+        has no data rows; a right without rows is left out. For every bucket whose
+        observed survival rate fell below the bucket's lower edge, the correction is how
+        far it fell below the bucket's centre; buckets at or above their lower edge, or
+        still empty, get 0."""
         try:
             with open(path, 'r', newline='') as f:
                 rows = list(csv.DictReader(f, delimiter='\t'))
@@ -118,23 +122,32 @@ class Predictor:
             logger.warning(f"No probability calibration from {path} (no data rows)")
             return None
 
-        last_row = rows[-1]
-        corrections = []
-        for column, value in last_row.items():
-            if not column or not column.endswith('%'):
+        last_row_of_right = {}
+        for row in rows:
+            last_row_of_right[row.get(RIGHT_COLUMN)] = row
+
+        corrections_of_right = {}
+        for right, last_row in last_row_of_right.items():
+            if right not in ('C', 'P'):
+                logger.warning(f"Skipping the rows of {path} with an unknown right: {right!r}")
                 continue
-            lower_pct, upper_pct = column[:-1].split('-')
-            lower, upper = float(lower_pct) / 100, float(upper_pct) / 100
-            correction = 0.0
-            if value not in (None, ''):
-                observed = float(value)
-                if observed < lower:
-                    correction = (lower + upper) / 2 - observed
-            corrections.append((lower, upper, correction))
-            logger.info(f"Calibration bucket {column} ({path}): observed {value or 'n/a'}, "
-                        f"correction {correction:.3f}")
-        logger.info(f"Loaded probability calibration from the {last_row.get('results_date')} row of {path}")
-        return corrections
+            corrections = []
+            for column, value in last_row.items():
+                if not column or not column.endswith('%'):
+                    continue
+                lower_pct, upper_pct = column[:-1].split('-')
+                lower, upper = float(lower_pct) / 100, float(upper_pct) / 100
+                correction = 0.0
+                if value not in (None, ''):
+                    observed = float(value)
+                    if observed < lower:
+                        correction = (lower + upper) / 2 - observed
+                corrections.append((lower, upper, correction))
+                logger.info(f"Calibration bucket {column} of {right} ({path}): observed {value or 'n/a'}, "
+                            f"correction {correction:.3f}")
+            corrections_of_right[right] = corrections
+            logger.info(f"Loaded {right} probability calibration from the {last_row.get('results_date')} row of {path}")
+        return corrections_of_right
 
     @staticmethod
     def _current_calibration_window():
@@ -147,14 +160,15 @@ class Predictor:
             return EARLY_TRADE_WINDOW
         return ALL_TRADES_WINDOW
 
-    def _calibrate(self, probability):
+    def _calibrate(self, probability, right):
         """probability minus the correction of the bucket it falls in (0 outside every
-        bucket), using the corrections of the current analysis-time window -- or of all
-        trades when that window's file couldn't be loaded."""
+        bucket), using right's corrections of the current analysis-time window -- or of all
+        trades when that window has none for right (its file couldn't be loaded, or has no
+        rows of right yet). No correction when all trades has none for right either."""
         window = self._current_calibration_window()
-        corrections = self.calibration_corrections.get(window)
+        corrections = self.calibration_corrections.get(window, {}).get(right)
         if corrections is None:
-            corrections = self.calibration_corrections.get(ALL_TRADES_WINDOW, [])
+            corrections = self.calibration_corrections.get(ALL_TRADES_WINDOW, {}).get(right, [])
         for index, (lower, upper, correction) in enumerate(corrections):
             is_last_bucket = index == len(corrections) - 1
             if lower <= probability < upper or (is_last_bucket and probability == upper):
@@ -205,7 +219,7 @@ class Predictor:
             logger.warning(f"Classifier call failed for {get_option_name(option)}: {e}")
             return math.nan
         if should_use_calibration:
-            calibrated_probability = self._calibrate(probability)
+            calibrated_probability = self._calibrate(probability, right)
             logger.info(f"Probability that max ask stays below {stop_loss:.2f} for {get_option_name(option)}: {calibrated_probability:.3f} "
                         f"(classifier: {probability:.3f}), "
                         f"Predicted max ask: {predicted_max_ask} (estimated sell price: {estimated_sell_price:.2f}, stop loss per option: {stop_loss_per_option:.2f})")

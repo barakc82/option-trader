@@ -119,28 +119,36 @@ class NetWorthCalculator:
         net_worth_after_change = net_liquidation_value_after_change - current_total_liability
         return net_worth_after_change
 
+    def get_pending_sell_positions(self, right):
+        """The open sell trades of right (calls 'C' or puts 'P'), as short positions of their
+        remaining quantity, so they can be added to the short options to check the portfolio
+        as if they all got filled. Trades that are cancelled or pending cancel, and trades
+        whose last trade date doesn't require the net worth check (see
+        is_net_worth_check_required), are left out."""
+        pending_sell_positions = []
+        for trade in self.trading_bot.get_open_trades():
+            if trade.order.action.upper() != 'SELL' or trade.contract.right != right:
+                continue
+            if trade.orderStatus.status == OrderStatus.PendingCancel or is_trade_cancelled(trade):
+                continue
+            if not is_net_worth_check_required(trade.contract.lastTradeDateOrContractMonth):
+                continue
+
+            # Negative, like the short positions, since calculate_net_worth_after_change only
+            # counts positions below 0.
+            pending_sell_positions.append(
+                Position(account='', contract=trade.contract, position=-trade.remaining(), avgCost=0))
+        return pending_sell_positions
+
     async def ensure_safe_exposure_with_all_trades(self):
         positions = self.trading_bot.get_short_options()
-        open_trades = self.trading_bot.get_open_trades()
         current_spx_value = self.index_price_manager.get_spx_price()
         if math.isnan(current_spx_value):
             logger.error(
                 "Cannot calculate max number of options for market rise because the S&P 500 index value is NaN")
             return FAILED
 
-        potential_portfolio = positions.copy()
-        open_sell_call_trades = [trade for trade in open_trades if trade.order.action.upper() == 'SELL' and trade.contract.right == 'C']
-        for open_sell_call_trade in open_sell_call_trades:
-            if open_sell_call_trade.orderStatus.status == OrderStatus.PendingCancel or is_trade_cancelled(open_sell_call_trade):
-                continue
-
-            call_option = open_sell_call_trade.contract
-            if not is_net_worth_check_required(call_option.lastTradeDateOrContractMonth):
-                continue
-
-            position = Position(account='', contract=call_option, position=open_sell_call_trade.remaining(), avgCost=0)
-            potential_portfolio.append(position)
-
+        potential_portfolio = positions + self.get_pending_sell_positions('C')
         net_liquidation_value = await self.account_data.get_net_liquidation_value()
         net_worth_after_rise = self.calculate_net_worth_after_change(FOLD_AFTER_MARKET_RISE, current_spx_value,
                                                                      potential_portfolio, net_liquidation_value)
@@ -148,20 +156,7 @@ class NetWorthCalculator:
             logger.info(f"Negative net worth in case of a market rise")
             return FAILED
 
-        potential_portfolio = positions.copy()
-        open_sell_put_trades = [trade for trade in open_trades if
-                                trade.order.action.upper() == 'SELL' and trade.contract.right == 'P']
-        for open_sell_put_trade in open_sell_put_trades:
-            if open_sell_put_trade.orderStatus.status == OrderStatus.PendingCancel or is_trade_cancelled(open_sell_put_trade):
-                continue
-
-            put_option = open_sell_put_trade.contract
-            if not is_net_worth_check_required(put_option.lastTradeDateOrContractMonth):
-                continue
-
-            position = Position(account='', contract=put_option, position=open_sell_put_trade.remaining(), avgCost=0)
-            potential_portfolio.append(position)
-
+        potential_portfolio = positions + self.get_pending_sell_positions('P')
         net_worth_after_drop = self.calculate_net_worth_after_change(FOLD_AFTER_MARKET_DROP, current_spx_value,
                                                                      potential_portfolio, net_liquidation_value)
         if net_worth_after_drop < 0:

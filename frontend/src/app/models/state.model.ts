@@ -84,8 +84,8 @@ export interface Position {
     liquidation_alert_time: number;
     liquidation_time: number;
     margin_lock: string;
-    last_put_option_price: number;
-    last_call_option_price: number;
+    last_put_option_price: number | string;  // "<price> (ML)" when the price level is ML-derived
+    last_call_option_price: number | string;
     call_margin_reduction: MarginReductionDetails | null;
     put_margin_reduction: MarginReductionDetails | null;
     put_options_above_minimal_sell_price: boolean;

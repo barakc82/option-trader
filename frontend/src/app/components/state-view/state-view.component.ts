@@ -4,6 +4,16 @@ import { StateService } from '../../services/state.service';
 import { State } from '../../models/state.model';
 import { SupervisorState } from '../../models/supervisor_state.model';
 
+type TabId = 'main' | 'recent-trades' | 'random-states' | 'position-initial-states';
+
+interface Tab {
+  id: TabId;
+  label: string;
+  count?: (state: State) => number;
+}
+
+const ACTIVE_TAB_STORAGE_KEY = 'state-view-active-tab';
+
 @Component({
   selector: 'app-state-view',
   standalone: true,
@@ -14,6 +24,36 @@ import { SupervisorState } from '../../models/supervisor_state.model';
 export class StateViewComponent implements OnInit {
   state: State | null = null;
   supervisor_state: SupervisorState | null = null;
+
+  readonly tabs: Tab[] = [
+    { id: 'main', label: 'Main' },
+    { id: 'recent-trades', label: 'Recent Trades', count: state => state.fills?.length ?? 0 },
+    { id: 'random-states', label: 'Random States', count: state => state.random_states?.length ?? 0 },
+    { id: 'position-initial-states', label: 'Position Initial States',
+      count: state => state.position_initial_states?.length ?? 0 },
+  ];
+  activeTab: TabId = this.readStoredTab();
+
+  selectTab(tab: TabId) {
+    this.activeTab = tab;
+    try {
+      localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, tab);
+    } catch {
+      // Storage unavailable (private window, blocked site data): the tab just isn't remembered.
+    }
+  }
+
+  private readStoredTab(): TabId {
+    try {
+      const stored = localStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
+      if (this.tabs.some(tab => tab.id === stored)) {
+        return stored as TabId;
+      }
+    } catch {
+      // Storage unavailable: start on the main tab.
+    }
+    return 'main';
+  }
 
   constructor(private stateService: StateService) {}
 

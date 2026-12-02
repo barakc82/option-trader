@@ -16,6 +16,8 @@ from .option_data_fetcher import OptionDataFetcher
 
 logger = logging.getLogger(__name__)
 
+SNAPSHOT_TIMEOUT_SEC = 60
+
 class MarketDataFetcher:
     _instance = None
 
@@ -213,7 +215,11 @@ class MarketDataFetcher:
         await self.ensure_market_data_type()
 
         write_heartbeat()
-        ticker_snapshots = await self.ib.reqTickersAsync(*contracts)
+        try:
+            ticker_snapshots = await asyncio.wait_for(self.ib.reqTickersAsync(*contracts), timeout=SNAPSHOT_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            logger.warning(f"reqTickersAsync timed out after {SNAPSHOT_TIMEOUT_SEC} seconds for {len(contracts)} contract(s) (TimeoutError)")
+            ticker_snapshots = []
         write_heartbeat()
 
         for ticker_snapshot in ticker_snapshots:

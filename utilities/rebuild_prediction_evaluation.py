@@ -152,6 +152,12 @@ def build_probability_buckets(window_records, expiration_dates, window_dir):
               bucket_rows)
     write_tsv(os.path.join(window_dir, 'aggregated_probability_buckets.csv'),
               ['results_date', 'right'] + aggregated_bucket_columns(), aggregated_rows)
+    # The last two rows are the last expiration's, one per right, pooled over every
+    # expiration -- so their counts are the running totals as they stand now.
+    bucket_columns = aggregated_bucket_columns()[:len(BUCKET_LOWER_BOUNDS)]
+    for right in RIGHTS:
+        counts = ', '.join(f"{column}: {count}" for column, count in zip(bucket_columns, total_record_counts[right]))
+        print(f"  {expiration_dates[-1]} {right} record counts: {counts}")
 
 
 def build_quantiles(window_records, expiration_dates, window_dir):

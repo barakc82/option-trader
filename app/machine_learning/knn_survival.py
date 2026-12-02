@@ -1,4 +1,4 @@
-"""k-nearest-neighbours as a ninth survival method, alongside logistic_survival.py
+"""k-nearest-neighbours as an eighth survival method, alongside logistic_survival.py
 and xgboost_survival.py.
 
 For every past trade keep R = max_ask / estimated_sell_price (how many times the
@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 TRANSFORM_NAME = "knn"
 
-N_NEIGHBORS_GRID = [25, 50, 100]
+N_NEIGHBORS_GRID = [50, 100, 200]
 
 KNN_SEARCH_TIME_BUDGET_SEC = SEARCH_TIME_BUDGET_SEC
 

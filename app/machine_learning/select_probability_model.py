@@ -258,7 +258,18 @@ def _select_best_model_distribution(df: pd.DataFrame, right: str,
               f"residual std [log_ratio_normal, subset={best_lrn.subset}] = {lrn_std:.4f}")
         logistic_spread_comparison = {"inv_log_k_coef": inv_log_k_coef, "log_ratio_normal_residual_std": lrn_std}
 
-    # XGBoost: an eighth method, built on the exact same k-grid replication
+    # kNN: an eighth method, P(survive) = share of the nearest past trades whose
+    # max_ask/credit stayed below the candidate's stop/credit (see knn_survival.py).
+    logger.info(f"  Transform = knn")
+    knn_results = knn_survival.search_knn_candidates(X, ctx, CANDIDATE_FEATURE_COLUMNS, score_method,
+                                                    fold_splits=fold_splits)
+    all_candidates.extend(knn_results)
+    knn_recommended = knn_survival.select_knn_recommended(knn_results)
+    per_transform_best["knn"] = knn_recommended
+    logger.info(f"    Best for knn (1-SE + fewest-features rule): subset={knn_recommended.subset}, "
+          f"score={knn_recommended.score:.4f}, n_neighbors={knn_recommended.n_neighbors}")
+
+    # XGBoost: a ninth method, built on the exact same k-grid replication
     # scaffolding as logistic (see xgboost_survival.py) and searched over the
     # same CANDIDATE_FEATURE_COLUMNS -- "same features as logistic" by
     # construction, not by convention. Its candidates are more
@@ -272,17 +283,6 @@ def _select_best_model_distribution(df: pd.DataFrame, right: str,
     per_transform_best["xgboost"] = xgboost_recommended
     logger.info(f"    Best for xgboost (1-SE + fewest-features rule): subset={xgboost_recommended.subset}, "
           f"score={xgboost_recommended.score:.4f}, reg_lambda={xgboost_recommended.reg_lambda}")
-
-    # kNN: a ninth method, P(survive) = share of the nearest past trades whose
-    # max_ask/credit stayed below the candidate's stop/credit (see knn_survival.py).
-    logger.info(f"  Transform = knn")
-    knn_results = knn_survival.search_knn_candidates(X, ctx, CANDIDATE_FEATURE_COLUMNS, score_method,
-                                                    fold_splits=fold_splits)
-    all_candidates.extend(knn_results)
-    knn_recommended = knn_survival.select_knn_recommended(knn_results)
-    per_transform_best["knn"] = knn_recommended
-    logger.info(f"    Best for knn (1-SE + fewest-features rule): subset={knn_recommended.subset}, "
-          f"score={knn_recommended.score:.4f}, n_neighbors={knn_recommended.n_neighbors}")
 
     # Fewest features within one standard error of the best score; ties by best score.
     best, best_scoring, se = select_one_se_fewest_features(all_candidates)

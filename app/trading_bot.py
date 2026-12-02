@@ -266,6 +266,7 @@ class TradingBot:
 
         return float(order_state.initMarginChange)
 
+    '''
     async def get_new_excess_liquidity(self, option, quantity, limit=0.05, action='BUY'):
         """The excess liquidity after an action ('BUY' or 'SELL') limit order, per its what-if
         order state: equityWithLoanAfter - maintMarginAfter. 0 when the response has no real
@@ -280,6 +281,7 @@ class TradingBot:
             return 0
 
         return equity_with_loan_after - float(order_state.maintMarginAfter)
+    '''
 
     async def modify_limit_order(self, limit_buy_trade, raw_limit):
         limit_price = self.limit_adjuster.adjust_limit_to_market_rules(raw_limit)
