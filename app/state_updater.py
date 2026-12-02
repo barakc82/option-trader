@@ -366,7 +366,7 @@ class StateUpdater:
         price_levels_manager = PriceLevelsManager()
         for right, key in (('P', 'last_put_option_price'), ('C', 'last_call_option_price')):
             price = round(price_levels_manager.get_last_option_price(right), 2)
-            state[key] = f"{price} (ML)" if price_levels_manager.is_last_option_ml_derived[right] else price
+            state[key] = f"{price} (ML)" if price_levels_manager.is_price_level_ml_derived(right) else price
         state['call_margin_reduction'] = opportunity_explorer.call_margin_reduction
         state['put_margin_reduction'] = opportunity_explorer.put_margin_reduction
         # Two lists, calls first and puts second, monitoring the progress of the candidate options for selling.

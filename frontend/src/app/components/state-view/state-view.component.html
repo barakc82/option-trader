@@ -161,6 +161,26 @@
         </p>
       </ng-container>
 
+      <ng-container *ngIf="activeTab === 'progress'">
+        <div class="progress-columns">
+          <section *ngFor="let right of progressRights" class="progress-column">
+            <h3>{{ right.label }}</h3>
+            <p *ngIf="progressEntries(right.index).length === 0" class="progress-empty">No candidates yet</p>
+            <div *ngFor="let entry of progressEntries(right.index)" class="progress-entry">
+              <div class="progress-entry-header">
+                <span class="progress-title">{{ entry.title }}</span>
+                <span class="progress-time">{{ progressTime(entry.timestamp) }}</span>
+              </div>
+              <ul *ngIf="entry.log.length" class="progress-log">
+                <li *ngFor="let item of entry.log">
+                  <span class="progress-time">{{ progressTime(item.timestamp) }}</span> {{ item.text }}
+                </li>
+              </ul>
+            </div>
+          </section>
+        </div>
+      </ng-container>
+
       <ng-container *ngIf="activeTab === 'recent-trades'">
         <table class="table recent-trades">
           <thead>

@@ -1,4 +1,5 @@
 import asyncio
+from ib_insync import OrderStatus
 import csv
 import json
 import os
@@ -272,8 +273,8 @@ class PositionsManager:
 
         price_levels_manager = PriceLevelsManager()
         for right in ['C', 'P']:
+            is_price_level_ml_derived = price_levels_manager.is_price_level_ml_derived(right)
             current_price_level = price_levels_manager.get_last_option_price(right)
-            is_price_level_ml_derived = price_levels_manager.is_last_option_ml_derived[right]
             if current_price_level < MINIMAL_SELL_PRICE_TO_CLOSE_POSITION:
                 continue
 
@@ -344,7 +345,21 @@ class PositionsManager:
 
         if trade.order.action.upper() == 'BUY':
             position_data.ml_derived_count -= min(fill.execution.shares, position_data.ml_derived_count)
+            if self.get_available_ml_slots_count(trade.contract.right) == 0:
+                self._cancel_ml_order_enablers()
 
+    def _cancel_ml_order_enablers(self):
+        """Cancels every open trade whose OrderData has is_ml_order_enabler set."""
+        for open_trade in self.trading_bot.get_open_trades():
+            order_data = order_id_to_order_data.get(open_trade.order.orderId)
+            if not order_data or not order_data.is_ml_order_enabler:
+                continue
+            if open_trade.orderStatus.status == OrderStatus.PendingCancel:
+                continue
+            logger.info(f"No ML slots are available, cancelling the ML order enabler "
+                        f"{open_trade.order.action} of {get_option_name(open_trade.contract)} "
+                        f"(order ID {open_trade.order.orderId})")
+            self.trading_bot.cancel_trade(open_trade)
 
     def on_filled(self, trade):
         position_initial_state = self.trading_bot.req_id_to_order_metadata.get(trade.order.orderId)

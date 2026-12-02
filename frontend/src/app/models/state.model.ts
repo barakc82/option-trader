@@ -63,6 +63,17 @@ export interface Position {
     required_level: number;
   }
 
+  export interface CandidateProgressLogEntry {
+    timestamp: string;
+    text: string;
+  }
+
+  export interface CandidateProgressEntry {
+    title: string;
+    timestamp: string;
+    log: CandidateProgressLogEntry[];
+  }
+
   export interface State {
     status: string;
     time: number;
@@ -95,6 +106,7 @@ export interface Position {
     random_states: PositionInitialState[];
     trades: Trade[];
     fills: Fill[];
+    candidate_progress?: CandidateProgressEntry[][];  // [calls, puts], oldest entry first
     spx_premium: number;
     daily_profit?: number;
   }

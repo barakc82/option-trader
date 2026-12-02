@@ -1,10 +1,10 @@
 import { Component, OnInit } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { StateService } from '../../services/state.service';
-import { State } from '../../models/state.model';
+import { CandidateProgressEntry, State } from '../../models/state.model';
 import { SupervisorState } from '../../models/supervisor_state.model';
 
-type TabId = 'main' | 'recent-trades' | 'random-states' | 'position-initial-states';
+type TabId = 'main' | 'progress' | 'recent-trades' | 'random-states' | 'position-initial-states';
 
 interface Tab {
   id: TabId;
@@ -27,6 +27,7 @@ export class StateViewComponent implements OnInit {
 
   readonly tabs: Tab[] = [
     { id: 'main', label: 'Main' },
+    { id: 'progress', label: 'Progress' },
     { id: 'recent-trades', label: 'Recent Trades', count: state => state.fills?.length ?? 0 },
     { id: 'random-states', label: 'Random States', count: state => state.random_states?.length ?? 0 },
     { id: 'position-initial-states', label: 'Position Initial States',
@@ -53,6 +54,23 @@ export class StateViewComponent implements OnInit {
       // Storage unavailable: start on the main tab.
     }
     return 'main';
+  }
+
+  // Index of each right in state.candidate_progress.
+  readonly progressRights = [
+    { label: 'Calls', index: 0 },
+    { label: 'Puts', index: 1 },
+  ];
+
+  /** The candidate progress entries of one right, newest first. */
+  progressEntries(index: number): CandidateProgressEntry[] {
+    return [...(this.state?.candidate_progress?.[index] ?? [])].reverse();
+  }
+
+  /** HH:mm of a candidate progress timestamp such as '25/11/26 17:03:42'. */
+  progressTime(timestamp: string): string {
+    const time = timestamp.split(' ').pop() ?? timestamp;
+    return time.split(':').slice(0, 2).join(':');
   }
 
   constructor(private stateService: StateService) {}

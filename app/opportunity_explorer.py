@@ -257,10 +257,14 @@ class OpportunityExplorer:
 
         logger.info('C', f"Failed to sell {quantity} options of {get_option_name(call_option)}")
         if quantity == 2:
-            logger.info(f"Testing sell 1 option of {get_option_name(call_option)}")
-            sell_option_result = await self.try_to_sell(call_option, 1, position_initial_state)
-            if not sell_option_result.success:
-                logger.info('C', f"Failed to sell 1 option of {get_option_name(call_option)}")
+            if sell_option_result.no_option_above_minimal_sell_price:
+                logger.info("Skipping the testing of selling 1 option since the estimated sell price is below the "
+                            "minimal sell price")
+            else:
+                logger.info(f"Testing sell 1 option of {get_option_name(call_option)}")
+                sell_option_result = await self.try_to_sell(call_option, 1, position_initial_state)
+                if not sell_option_result.success:
+                    logger.info('C', f"Failed to sell 1 option of {get_option_name(call_option)}")
 
         await self.handle_call_sell_failure(call_option, sell_option_result, call_options, open_trades)
         self.no_call_options_above_minimal_sell_price = sell_option_result.no_option_above_minimal_sell_price
@@ -391,10 +395,14 @@ class OpportunityExplorer:
             if self.price_levels_manager.is_last_option_ml_derived[option.right]:
                 self.pending_trades_manager.notify_ml_derived_option_sell_submitted(option)
         elif result.required_initial_margin:
-            missing_sum = result.required_initial_margin - result.initial_margin_after
+            missing_sum = abs(result.required_initial_margin - result.initial_margin_after)
             self.report_candidate_failure(option.right,
                                           text=f"Failed to sell {quantity} options of {get_option_name(option)} because "
-                                               f"the required equity is missing {missing_sum}")
+                                               f"the required equity is missing {missing_sum:.0f}")
+        elif result.no_option_above_minimal_sell_price:
+            self.report_candidate_failure(option.right,
+                                          text=f"Failed to sell {quantity} options of {get_option_name(option)} because "
+                                               f"the estimated sell price is below the minimum sell price")
         return result
 
     async def try_to_sell_put_options(self, open_trades, options):
@@ -480,12 +488,17 @@ class OpportunityExplorer:
             return sell_option_result
 
         logger.info('P', f"Failed to sell {quantity} options of {get_option_name(put_option)}")
+
         if quantity == 2:
-            logger.info(f"Testing sell 1 option of {get_option_name(put_option)}")
-            sell_option_result = await self.try_to_sell(put_option, 1, position_initial_state)
-            if sell_option_result.success:
-                return sell_option_result
-            logger.info('P', f"Failed to sell 1 option of {get_option_name(put_option)}")
+            if sell_option_result.no_option_above_minimal_sell_price:
+                logger.info("Skipping the testing of selling 1 option since the estimated sell price is below the "
+                            "minimal sell price")
+            else:
+                logger.info(f"Testing sell 1 option of {get_option_name(put_option)}")
+                sell_option_result = await self.try_to_sell(put_option, 1, position_initial_state)
+                if sell_option_result.success:
+                    return sell_option_result
+                logger.info('P', f"Failed to sell 1 option of {get_option_name(put_option)}")
 
         await self.handle_put_sell_failure(put_option, sell_option_result, put_options, open_trades)
         if sell_option_result.no_option_above_minimal_sell_price:

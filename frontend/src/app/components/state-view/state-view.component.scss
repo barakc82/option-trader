@@ -107,6 +107,54 @@
     }
   }
   
+  .progress-columns {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 16px;
+  }
+
+  .progress-column h3 {
+    margin: 0 0 8px;
+    color: #2c3e50;
+  }
+
+  .progress-entry {
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+  }
+
+  .progress-entry-header {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .progress-title {
+    font-weight: bold;
+  }
+
+  .progress-time {
+    color: #777;
+    font-size: 0.85em;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .progress-log {
+    margin: 6px 0 0;
+    padding-left: 18px;
+
+    li {
+      margin: 2px 0;
+    }
+  }
+
+  .progress-empty {
+    color: #777;
+  }
+
   /*.high-delta {
     font-weight: bold;
   }*/

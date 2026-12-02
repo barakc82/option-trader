@@ -124,7 +124,7 @@ def is_trade_cancelled(trade_result):
 
 
 def get_option_name(option):
-    return f"{option.right} {option.strike}"
+    return f"{option.right} {int(option.strike)}"
 
 
 def is_reduced_safe_cushion_time():
