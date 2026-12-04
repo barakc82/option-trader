@@ -7,8 +7,7 @@ stop_loss as the threshold. The raw classifier output is used: the live Predicto
 calibration corrections are not applied. The trades are then grouped into fixed ranges of
 predicted probability (PROBABILITY_BUCKET_EDGES) and, for each range, the plot shows the
 share that did not hit the stop loss (with a 95% Wilson interval) next to the mean
-predicted probability in that range. One panel per right, plus one for both rights
-pooled.
+predicted probability in that range. One panel per right.
 
 Not hitting the stop loss uses the shared survival label
 (survival_scoring.compute_survival_label): max_ask strictly below stop_loss, so a tie is
@@ -177,7 +176,6 @@ def main():
         return
 
     panels = [(RIGHT_NAMES[right], predictions[predictions["right"] == right]) for right in RIGHTS]
-    panels.append(("Both rights", predictions))
 
     fig, axes = plt.subplots(1, len(panels), figsize=(6.5 * len(panels), 6), facecolor=CHART_SURFACE)
     for ax, (title, panel_predictions) in zip(np.atleast_1d(axes), panels):

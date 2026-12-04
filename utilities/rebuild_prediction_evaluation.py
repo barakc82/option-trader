@@ -14,10 +14,12 @@ split into calls and puts:
     quantiles/<window>/quantiles_<n>.csv (n in QUANTILE_DIVISIONS)
         results_date, right, bucket, ...: per right, the equal-count quantiles of every
         prediction up to results_date
+    quantiles/<window>/histogram_<right>.csv
+        the per-right probability histograms of every prediction, which the evaluator keeps
+        adding to
 
 The windows (all, early_trade, very_early_trade), buckets, quantile rule and number formats
-are the evaluator's own; the histogram files are not written (the quantiles are computed
-from in-memory histograms). Every expiration gets rows for both rights, except in the
+are the evaluator's own. Every expiration gets rows for both rights, except in the
 quantile files, which skip a right until it has predictions.
 
 Only rows that carry the evaluation result (HIT_STOP_LOSS_COLUMN, added when the evaluator
@@ -37,7 +39,7 @@ from collections import defaultdict
 
 from app.predictions_evaluator import (
     ALL_PREDICTIONS_CSV, BUCKET_LOWER_BOUNDS, EXPIRATION_DATE_COLUMN, HIT_STOP_LOSS_COLUMN, QUANTILE_DIVISIONS,
-    QUANTILES_COLUMNS, PredictionsEvaluator, aggregated_bucket_columns, aggregated_bucket_values,
+    QUANTILES_FILE_COLUMNS, PredictionsEvaluator, aggregated_bucket_columns, aggregated_bucket_values,
 )
 from utilities.utils import (PREDICTION_EVALUATION_DIR, is_early_closing_time, is_early_trade,
                              is_first_five_minutes_of_closing_time)
@@ -161,7 +163,8 @@ def build_probability_buckets(window_records, expiration_dates, window_dir):
 
 
 def build_quantiles(window_records, expiration_dates, window_dir):
-    """quantiles_<n>.csv of one window, for every n in QUANTILE_DIVISIONS."""
+    """quantiles_<n>.csv of one window, for every n in QUANTILE_DIVISIONS, and the histogram_<right>.csv
+    files the evaluator keeps adding to."""
     histograms = {right: PredictionsEvaluator._empty_histogram() for right in RIGHTS}
     rows = {number_of_quantiles: [] for number_of_quantiles in QUANTILE_DIVISIONS}
     for expiration_date in expiration_dates:
@@ -175,9 +178,14 @@ def build_quantiles(window_records, expiration_dates, window_dir):
                 for group_values in PredictionsEvaluator.quantile_values(number_of_quantiles, histograms[right]):
                     rows[number_of_quantiles].append([expiration_date, right] + group_values)
 
-    header = QUANTILES_COLUMNS[:1] + ['right'] + QUANTILES_COLUMNS[1:]
     for number_of_quantiles, quantile_rows in rows.items():
-        write_tsv(os.path.join(window_dir, f"quantiles_{number_of_quantiles}.csv"), header, quantile_rows)
+        write_tsv(os.path.join(window_dir, f"quantiles_{number_of_quantiles}.csv"), QUANTILES_FILE_COLUMNS,
+                  quantile_rows)
+    for right in RIGHTS:
+        histogram_path = os.path.join(window_dir, f"histogram_{right}.csv")
+        PredictionsEvaluator.write_histogram(histogram_path, histograms[right])
+        print(f"Wrote the {right} histogram ({int(histograms[right]['prediction_count'].sum())} prediction(s)) "
+              f"to {histogram_path}")
 
 
 def rebuild(predictions_csv=ALL_PREDICTIONS_CSV, output_dir=NEXT_GENERATION_DIR):
