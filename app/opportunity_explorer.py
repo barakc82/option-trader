@@ -601,7 +601,7 @@ class OpportunityExplorer:
         missing_sum = required_initial_margin - initial_margin_after_sell
         if initial_margin_change == 0:
             logger.info(
-                f"Initial margin change for buying {get_option_name(available_cheap_call_option)} is 0, will not buy it")
+                f"Initial margin change for buying {get_option_name(available_cheap_call_option)} is 0, will not buy it. Margin lock suspected")
             self.call_margin_reduction = {
                 'option': get_option_name(available_cheap_call_option),
                 'margin_deficiency': round(abs(missing_sum))
@@ -667,10 +667,10 @@ class OpportunityExplorer:
         missing_sum = required_initial_margin - initial_margin_after_sell
         if initial_margin_change == 0:
             logger.info(
-                f"Initial margin change for buying {get_option_name(available_cheap_put_option)} is 0, will not buy it")
+                f"Initial margin change for buying {get_option_name(available_cheap_put_option)} is 0, will not buy it. Margin lock suspected")
             initial_margin_change = await self.trading_bot.get_initial_margin_change(available_cheap_put_option, 2)
             logger.info(
-                f"Initial margin change for 2 units is {initial_margin_change}")
+                f"barak: Initial margin change for 2 units is {initial_margin_change}")
             self.put_margin_reduction = {
                 'option': get_option_name(available_cheap_put_option),
                 'margin_deficiency': round(abs(missing_sum))

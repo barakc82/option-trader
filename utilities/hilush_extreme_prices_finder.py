@@ -4,12 +4,12 @@ from datetime import datetime, timedelta
 
 from utilities.database_access import get_worksheet
 
-history_days = 30
-
 hilush_sheet = get_worksheet("הילוש")
 quotes_sheet = get_worksheet("$$$$")
 
-start_date_string = hilush_sheet.get(range_name=f"P55")[0][0]
+sheet_range = hilush_sheet.get(range_name=f"O55:P55")
+history_days = int(sheet_range[0][0])
+start_date_string = sheet_range[0][1]
 start_date = datetime.strptime(start_date_string, "%d/%m/%y")
 
 ib = IB()

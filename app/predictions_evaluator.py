@@ -2,16 +2,16 @@ import asyncio
 import bisect
 import csv
 import glob
+import itertools
 import logging
 import math
 import os
+from collections import defaultdict
 from datetime import datetime, timezone
 
-import numpy as np
 
 from utilities.utils import new_york_timezone, REGULAR_HOURS_END_TIME, is_early_closing_time, is_early_trade, \
     is_first_five_minutes_of_closing_time, ISRAEL_TIMEZONE, PREDICTION_EVALUATION_DIR
-from .machine_learning.survival_scoring import minutes_to_expiration_multiplier
 from .market_data_fetcher import MarketDataFetcher
 
 logger = logging.getLogger(__name__)
@@ -24,19 +24,12 @@ PROBABILITY_BUCKETS_CSV_PATH = f"{PERCENTAGE_BUCKETS_DIR}/all/probability_bucket
 EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH = f"{PERCENTAGE_BUCKETS_DIR}/early_trade/probability_buckets.csv"
 VERY_EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH = f"{PERCENTAGE_BUCKETS_DIR}/very_early_trade/probability_buckets.csv"
 QUANTILES_DIR = f"{PREDICTION_EVALUATION_DIR}/quantiles"
-HISTOGRAM_CSV_PATH = f"{QUANTILES_DIR}/all/histogram.csv"
-EARLY_TRADE_HISTOGRAM_CSV_PATH = f"{QUANTILES_DIR}/early_trade/histogram.csv"
-VERY_EARLY_TRADE_HISTOGRAM_CSV_PATH = f"{QUANTILES_DIR}/very_early_trade/histogram.csv"
-# Fixed-resolution probability histograms kept in the *HISTOGRAM_CSV_PATH files: one bin per
-# 0.01 percentage point from 0.00% to 100.00% (HISTOGRAM_BINS bins, bin i = probability i / 10000).
-HISTOGRAM_RESOLUTION = 10000
-HISTOGRAM_BINS = HISTOGRAM_RESOLUTION + 1
-HISTOGRAM_COLUMNS = ['probability_pct', 'prediction_count', 'survival_count', 'stop_loss_hit_count', 'weight_sum']
-# Each *HISTOGRAM_CSV_PATH names a window's folder: the histograms themselves are kept per
-# right, in histogram_<right>.csv next to it (see right_histogram_csv_path). After each
-# histogram update, every division in QUANTILE_DIVISIONS gets its own file in that folder,
-# quantiles_<n>.csv (see quantiles_csv_path), with one row per right and equal-count
-# quantile of all that right's predictions so far.
+# Analysis-time windows: every record, records sampled during early trade, and records
+# sampled in the first five minutes of closing time. Each has its own quantiles folder.
+WINDOWS = ('all', 'early_trade', 'very_early_trade')
+# After each processed expiration, every division in QUANTILE_DIVISIONS of every window gets
+# rows appended to its own file, quantiles_<n>.csv (see quantiles_csv_path): one per right
+# and equal-count quantile of all that right's evaluated predictions in ALL_PREDICTIONS_CSV.
 QUANTILE_DIVISIONS = (3, 4)
 QUANTILES_COLUMNS = ['results_date', 'bucket', 'min_probability', 'max_probability', 'mean_predicted',
                      'survival_rate', 'hits', 'samples']
@@ -54,14 +47,54 @@ BUCKETS_COLUMNS = ['expiration_date', 'right', 'bucket_lower_bound', 'record_cou
 EXPIRATION_DATE_COLUMN = 'expiration_date'
 HIT_STOP_LOSS_COLUMN = 'hit_stop_loss'
 
-def right_histogram_csv_path(histogram_file, right):
-    """The histogram file of one right, in the same folder as histogram_file."""
-    return os.path.join(os.path.dirname(histogram_file), f"histogram_{right}.csv")
+def quantiles_csv_path(window, number_of_quantiles):
+    """The quantiles file of one window and division."""
+    return f"{QUANTILES_DIR}/{window}/quantiles_{number_of_quantiles}.csv"
 
 
-def quantiles_csv_path(histogram_file, number_of_quantiles):
-    """The quantiles file of one division, in the same folder as its histogram file."""
-    return os.path.join(os.path.dirname(histogram_file), f"quantiles_{number_of_quantiles}.csv")
+def record_windows(record_time):
+    """The WINDOWS a record sampled at record_time (NY-localized) belongs to."""
+    windows = ['all']
+    # Same window is_early_closing_hours() checks, applied to when the record was sampled.
+    if is_early_closing_time(record_time) or is_early_trade(record_time):
+        windows.append('early_trade')
+    if is_first_five_minutes_of_closing_time(record_time):
+        windows.append('very_early_trade')
+    return windows
+
+
+def load_evaluated_records(predictions_csv=ALL_PREDICTIONS_CSV):
+    """The rows of predictions_csv that carry an evaluation result (HIT_STOP_LOSS_COLUMN is
+    True/False) and a probability, each as a dict with expiration_date, right, probability,
+    hit_stop_loss, estimated_sell_price, stop_loss, expected_profit, minutes_to_expiration
+    and the windows it belongs to; and how many rows were skipped, by reason (rows appended
+    before HIT_STOP_LOSS_COLUMN existed, rows that could not be evaluated, rows without a
+    probability)."""
+    records = []
+    skipped = defaultdict(int)
+    with open(predictions_csv, 'r', newline='') as f:
+        for row in csv.DictReader(f, delimiter='\t'):
+            hit_stop_loss = (row.get(HIT_STOP_LOSS_COLUMN) or '').strip()
+            if hit_stop_loss not in ('True', 'False'):
+                skipped['without an evaluation result'] += 1
+                continue
+            probability = float(row['probability'])
+            if math.isnan(probability):
+                skipped['without a probability'] += 1
+                continue
+
+            records.append({
+                'expiration_date': row[EXPIRATION_DATE_COLUMN],
+                'right': row['right'],
+                'probability': probability,
+                'hit_stop_loss': hit_stop_loss == 'True',
+                'estimated_sell_price': float(row['estimated_sell_price']),
+                'stop_loss': float(row['stop_loss']),
+                'expected_profit': float(row['expected_profit']),
+                'minutes_to_expiration': int(row['minutes_to_expiration']),
+                'windows': record_windows(PredictionsEvaluator._parse_record_time(row['datetime'])),
+            })
+    return records, dict(skipped)
 
 
 def aggregated_bucket_columns():
@@ -146,6 +179,7 @@ class PredictionsEvaluator:
             if evaluated_rows is not None:
                 processed_any_file = True
                 self._append_to_all_predictions(csv_path, evaluated_rows, expiration_date_str)
+                self._log_quantiles(expiration_date_str)
                 os.remove(csv_path)
                 logger.info(f"PredictionsEvaluator: Deleted {csv_path} after processing")
 
@@ -252,9 +286,6 @@ class PredictionsEvaluator:
         realized_profits_of_right = {right: [] for right in RIGHTS}
         bucket_record_counts = {right: [0] * len(BUCKET_LOWER_BOUNDS) for right in RIGHTS}
         bucket_hit_counts = {right: [0] * len(BUCKET_LOWER_BOUNDS) for right in RIGHTS}
-        histogram = {right: self._empty_histogram() for right in RIGHTS}
-        early_trade_histogram = {right: self._empty_histogram() for right in RIGHTS}
-        very_early_trade_histogram = {right: self._empty_histogram() for right in RIGHTS}
         early_closing_bucket_record_counts = {right: [0] * len(BUCKET_LOWER_BOUNDS) for right in RIGHTS}
         early_closing_bucket_hit_counts = {right: [0] * len(BUCKET_LOWER_BOUNDS) for right in RIGHTS}
         very_early_closing_bucket_record_counts = {right: [0] * len(BUCKET_LOWER_BOUNDS) for right in RIGHTS}
@@ -317,17 +348,9 @@ class PredictionsEvaluator:
                 realized_profits_of_right[right].append(realized_profit)
 
                 probability = float(record['probability'])
-                # Same window is_early_closing_hours() checks, applied to when the record was sampled.
-                is_early_trade_record = is_early_closing_time(record_start_time) or is_early_trade(record_start_time)
-                is_very_early_trade_record = is_first_five_minutes_of_closing_time(record_start_time)
-
-                histogram_args = (probability, hit_stop_loss, estimated_sell_price, stop_loss,
-                                  int(record['minutes_to_expiration']))
-                self._add_to_histogram(histogram[right], *histogram_args)
-                if is_early_trade_record:
-                    self._add_to_histogram(early_trade_histogram[right], *histogram_args)
-                if is_very_early_trade_record:
-                    self._add_to_histogram(very_early_trade_histogram[right], *histogram_args)
+                windows = record_windows(record_start_time)
+                is_early_trade_record = 'early_trade' in windows
+                is_very_early_trade_record = 'very_early_trade' in windows
 
                 bucket_index = bisect.bisect_right(BUCKET_LOWER_BOUNDS, probability) - 1
                 if bucket_index >= 0:
@@ -355,10 +378,6 @@ class PredictionsEvaluator:
                           early_closing_bucket_record_counts, early_closing_bucket_hit_counts)
         self._log_buckets(VERY_EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH, expiration_date_str,
                           very_early_closing_bucket_record_counts, very_early_closing_bucket_hit_counts)
-        self._update_probability_histogram(HISTOGRAM_CSV_PATH, histogram, expiration_date_str)
-        self._update_probability_histogram(EARLY_TRADE_HISTOGRAM_CSV_PATH, early_trade_histogram, expiration_date_str)
-        self._update_probability_histogram(VERY_EARLY_TRADE_HISTOGRAM_CSV_PATH, very_early_trade_histogram,
-                                           expiration_date_str)
 
         logger.info(f"PredictionsEvaluator: Processed {csv_path} into {len(grouped)} strike/right group(s); "
                     f"average expected profit over {len(expected_profits)} record(s) = {average_expected_profit:.4f}; "
@@ -376,137 +395,75 @@ class PredictionsEvaluator:
         return record_time.astimezone(new_york_timezone)
 
     @staticmethod
-    def _empty_histogram():
-        return {
-            'prediction_count': np.zeros(HISTOGRAM_BINS, dtype=np.int64),
-            'survival_count': np.zeros(HISTOGRAM_BINS, dtype=np.int64),
-            'stop_loss_hit_count': np.zeros(HISTOGRAM_BINS, dtype=np.int64),
-            'weight_sum': np.zeros(HISTOGRAM_BINS, dtype=float),
-        }
-
-    @staticmethod
-    def _add_to_histogram(histogram, probability, hit_stop_loss, estimated_sell_price, stop_loss,
-                          minutes_to_expiration):
-        """Adds one evaluated record to its 0.01-percentage-point bin. The sample weight is
-        the one model selection scores with (survival_scoring.trade_weight): the
-        minutes-to-expiration range multiplier."""
-        if math.isnan(probability):
+    def _log_quantiles(expiration_date_str):
+        """For every window and division in QUANTILE_DIVISIONS, appends to its quantiles file
+        (quantiles_csv_path, QUANTILES_FILE_COLUMNS) the quantiles of each right's evaluated
+        predictions in the whole ALL_PREDICTIONS_CSV (see load_evaluated_records), under
+        results_date expiration_date_str: per right, the predictions ordered by predicted
+        probability split into groups of (as near as possible) equal size, one row per group
+        with its probability range, mean predicted probability, observed survival rate,
+        stop-loss hits and sample count. A right without predictions gets no rows. Nothing
+        is written to a quantiles file with a different header (see _has_header)."""
+        if not os.path.exists(ALL_PREDICTIONS_CSV):
             return
-        bin_index = min(max(round(probability * HISTOGRAM_RESOLUTION), 0), HISTOGRAM_RESOLUTION)
-        histogram['prediction_count'][bin_index] += 1
-        if hit_stop_loss:
-            histogram['stop_loss_hit_count'][bin_index] += 1
-        else:
-            histogram['survival_count'][bin_index] += 1
-        weight = minutes_to_expiration_multiplier([minutes_to_expiration])[0]
-        histogram['weight_sum'][bin_index] += weight
+        records, _ = load_evaluated_records(ALL_PREDICTIONS_CSV)
+        for window in WINDOWS:
+            records_of_right = {right: [record for record in records
+                                        if window in record['windows'] and record['right'] == right]
+                                for right in RIGHTS}
+            if not any(records_of_right.values()):
+                continue
+
+            for number_of_quantiles in QUANTILE_DIVISIONS:
+                quantiles_file = quantiles_csv_path(window, number_of_quantiles)
+                if not PredictionsEvaluator._has_header(quantiles_file, QUANTILES_FILE_COLUMNS):
+                    continue
+                os.makedirs(os.path.dirname(quantiles_file), exist_ok=True)
+                write_header = not os.path.exists(quantiles_file)
+                with open(quantiles_file, 'a', newline='') as f:
+                    writer = csv.writer(f, delimiter='\t')
+                    if write_header:
+                        writer.writerow(QUANTILES_FILE_COLUMNS)
+                    for right in RIGHTS:
+                        for group_values in PredictionsEvaluator.quantile_values(number_of_quantiles,
+                                                                                 records_of_right[right]):
+                            writer.writerow([expiration_date_str, right] + group_values)
+            counts = ', '.join(f"{right}: {len(records_of_right[right])}" for right in RIGHTS)
+            logger.info(f"Logged the quantiles of the {window} window ({counts} prediction(s)) for "
+                        f"{expiration_date_str}")
 
     @staticmethod
-    def _update_probability_histogram(histogram_file, histograms, expiration_date_str):
-        """For each right, adds this file's histogram of that right (histograms is keyed by
-        right) to the running one in right_histogram_csv_path(histogram_file, right), then
-        logs the running histograms' quantiles for every division in QUANTILE_DIVISIONS,
-        each to its own file."""
-        totals_of_right = {}
-        for right in RIGHTS:
-            right_histogram_file = right_histogram_csv_path(histogram_file, right)
-            totals = PredictionsEvaluator.read_histogram(right_histogram_file)
-            for column in totals:
-                totals[column] += histograms[right][column]
-            PredictionsEvaluator.write_histogram(right_histogram_file, totals)
-            logger.info(f"Updated the probability histogram in {right_histogram_file}: "
-                        f"{int(histograms[right]['prediction_count'].sum())} new prediction(s), "
-                        f"{int(totals['prediction_count'].sum())} in total")
-            totals_of_right[right] = totals
-
-        for number_of_quantiles in QUANTILE_DIVISIONS:
-            PredictionsEvaluator._log_quantiles(quantiles_csv_path(histogram_file, number_of_quantiles),
-                                                number_of_quantiles, totals_of_right, expiration_date_str)
-
-    @staticmethod
-    def read_histogram(histogram_file):
-        """The histogram kept in histogram_file, or an empty one when it doesn't exist."""
-        totals = PredictionsEvaluator._empty_histogram()
-        if os.path.exists(histogram_file):
-            with open(histogram_file, 'r', newline='') as f:
-                for bin_index, row in enumerate(csv.DictReader(f, delimiter='\t')):
-                    for column in ('prediction_count', 'survival_count', 'stop_loss_hit_count'):
-                        totals[column][bin_index] = int(row[column])
-                    totals['weight_sum'][bin_index] = float(row['weight_sum'])
-        return totals
-
-    @staticmethod
-    def write_histogram(histogram_file, totals):
-        """Writes all HISTOGRAM_BINS rows of totals to histogram_file, to a temporary file
-        first that is then swapped in, so a crash mid-write can't leave a partial histogram."""
-        os.makedirs(os.path.dirname(histogram_file), exist_ok=True)
-        temporary_path = f"{histogram_file}.tmp"
-        with open(temporary_path, 'w', newline='') as f:
-            writer = csv.writer(f, delimiter='\t')
-            writer.writerow(HISTOGRAM_COLUMNS)
-            for bin_index in range(HISTOGRAM_BINS):
-                writer.writerow([f"{bin_index * 100 / HISTOGRAM_RESOLUTION:.2f}",
-                                 totals['prediction_count'][bin_index], totals['survival_count'][bin_index],
-                                 totals['stop_loss_hit_count'][bin_index], round(totals['weight_sum'][bin_index], 4)])
-        os.replace(temporary_path, histogram_file)
-
-    @staticmethod
-    def _log_quantiles(quantiles_file, number_of_quantiles, totals_of_right, expiration_date_str):
-        """For each right (totals_of_right is keyed by right), splits all predictions in its
-        running histogram, ordered by predicted probability, into number_of_quantiles groups
-        of (as near as possible) equal size and appends one row per group to quantiles_file
-        (QUANTILES_FILE_COLUMNS): the right, the group's probability range, mean predicted
-        probability, observed survival rate, stop-loss hits and sample count. A right
-        without predictions yet gets no rows. Bins are never split, so a group holds every
-        prediction of each bin it covers; a bin goes to the group in which its first
-        prediction falls. Nothing is written when quantiles_file has a different header
-        (see _has_header)."""
-        if not any(totals['prediction_count'].sum() for totals in totals_of_right.values()):
-            return
-        if not PredictionsEvaluator._has_header(quantiles_file, QUANTILES_FILE_COLUMNS):
-            return
-
-        os.makedirs(os.path.dirname(quantiles_file), exist_ok=True)
-        write_header = not os.path.exists(quantiles_file)
-        with open(quantiles_file, 'a', newline='') as f:
-            writer = csv.writer(f, delimiter='\t')
-            if write_header:
-                writer.writerow(QUANTILES_FILE_COLUMNS)
-            for right in RIGHTS:
-                for group_values in PredictionsEvaluator.quantile_values(number_of_quantiles, totals_of_right[right]):
-                    writer.writerow([expiration_date_str, right] + group_values)
-        counts = ', '.join(f"{right}: {int(totals_of_right[right]['prediction_count'].sum())}" for right in RIGHTS)
-        logger.info(f"Logged {number_of_quantiles} quantile(s) per right of the predictions ({counts}) to {quantiles_file}")
-
-    @staticmethod
-    def quantile_values(number_of_quantiles, totals):
-        """The quantiles of the predictions in the histogram totals (see _log_quantiles), as
-        one list per group: the QUANTILES_COLUMNS values after results_date. Empty when the
-        histogram has no predictions."""
-        counts = totals['prediction_count']
-        total_count = int(counts.sum())
+    def quantile_values(number_of_quantiles, records):
+        """The quantiles of records (each with probability and hit_stop_loss), as one list per
+        group: the QUANTILES_COLUMNS values after results_date. The records, ordered by
+        probability, are split into number_of_quantiles groups of (as near as possible)
+        equal size. Records with the same probability are never split: they all go to the
+        group in which the first of them falls, so a group can end up empty when there are
+        too few distinct probabilities. Empty when there are no records."""
+        total_count = len(records)
         if not total_count:
             return []
 
-        probabilities = np.arange(HISTOGRAM_BINS) / HISTOGRAM_RESOLUTION
-        predictions_before_bin = np.cumsum(counts) - counts
-        group_of_bin = np.minimum(predictions_before_bin * number_of_quantiles // total_count, number_of_quantiles - 1)
+        groups = [[] for _ in range(number_of_quantiles)]
+        records_before = 0
+        for _, same_probability in itertools.groupby(sorted(records, key=lambda r: r['probability']),
+                                                     key=lambda r: r['probability']):
+            same_probability = list(same_probability)
+            group = min(records_before * number_of_quantiles // total_count, number_of_quantiles - 1)
+            groups[group].extend(same_probability)
+            records_before += len(same_probability)
 
-        groups = []
-        for group in range(number_of_quantiles):
-            in_group = (group_of_bin == group) & (counts > 0)
-            samples = int(counts[in_group].sum())
-            if not samples:
-                # Too few distinct bins to fill every group (e.g. very few predictions so far).
-                groups.append([group + 1, '', '', '', '', 0, 0])
+        values = []
+        for group, group_records in enumerate(groups, start=1):
+            if not group_records:
+                values.append([group, '', '', '', '', 0, 0])
                 continue
-            group_probabilities = probabilities[in_group]
-            mean_predicted = float((group_probabilities * counts[in_group]).sum() / samples)
-            survival_rate = float(totals['survival_count'][in_group].sum() / samples)
-            hits = int(totals['stop_loss_hit_count'][in_group].sum())
-            groups.append([group + 1, f"{group_probabilities.min():.4f}", f"{group_probabilities.max():.4f}",
-                           f"{mean_predicted:.4f}", f"{survival_rate:.4f}", hits, samples])
-        return groups
+            samples = len(group_records)
+            probabilities = [record['probability'] for record in group_records]
+            hits = sum(1 for record in group_records if record['hit_stop_loss'])
+            values.append([group, f"{min(probabilities):.4f}", f"{max(probabilities):.4f}",
+                           f"{sum(probabilities) / samples:.4f}", f"{(samples - hits) / samples:.4f}", hits, samples])
+        return values
 
     @staticmethod
     def _log_averages(expiration_date_str, expected_profits_of_right, realized_profits_of_right):

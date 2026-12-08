@@ -14,9 +14,6 @@ split into calls and puts:
     quantiles/<window>/quantiles_<n>.csv (n in QUANTILE_DIVISIONS)
         results_date, right, bucket, ...: per right, the equal-count quantiles of every
         prediction up to results_date
-    quantiles/<window>/histogram_<right>.csv
-        the per-right probability histograms of every prediction, which the evaluator keeps
-        adding to
 
 The windows (all, early_trade, very_early_trade), buckets, quantile rule and number formats
 are the evaluator's own. Every expiration gets rows for both rights, except in the
@@ -33,63 +30,15 @@ Run from the repo root:
 """
 import bisect
 import csv
-import math
 import os
-from collections import defaultdict
 
 from app.predictions_evaluator import (
-    ALL_PREDICTIONS_CSV, BUCKET_LOWER_BOUNDS, EXPIRATION_DATE_COLUMN, HIT_STOP_LOSS_COLUMN, QUANTILE_DIVISIONS,
-    QUANTILES_FILE_COLUMNS, PredictionsEvaluator, aggregated_bucket_columns, aggregated_bucket_values,
+    ALL_PREDICTIONS_CSV, BUCKET_LOWER_BOUNDS, QUANTILE_DIVISIONS, QUANTILES_FILE_COLUMNS, RIGHTS, WINDOWS,
+    PredictionsEvaluator, aggregated_bucket_columns, aggregated_bucket_values, load_evaluated_records,
 )
-from utilities.utils import (PREDICTION_EVALUATION_DIR, is_early_closing_time, is_early_trade,
-                             is_first_five_minutes_of_closing_time)
+from utilities.utils import PREDICTION_EVALUATION_DIR
 
 NEXT_GENERATION_DIR = os.path.join(PREDICTION_EVALUATION_DIR, 'next_generation')
-RIGHTS = ['C', 'P']
-WINDOWS = ['all', 'early_trade', 'very_early_trade']
-
-
-def load_evaluated_records(predictions_csv):
-    """The rows of predictions_csv that can be rebuilt from, each as a dict with
-    expiration_date, right, probability, hit_stop_loss, estimated_sell_price, stop_loss,
-    expected_profit, minutes_to_expiration and the windows it belongs to."""
-    records = []
-    skipped = defaultdict(int)
-    with open(predictions_csv, 'r', newline='') as f:
-        for row in csv.DictReader(f, delimiter='\t'):
-            hit_stop_loss = (row.get(HIT_STOP_LOSS_COLUMN) or '').strip()
-            if hit_stop_loss not in ('True', 'False'):
-                skipped['without an evaluation result'] += 1
-                continue
-            probability = float(row['probability'])
-            if math.isnan(probability):
-                skipped['without a probability'] += 1
-                continue
-
-            record_time = PredictionsEvaluator._parse_record_time(row['datetime'])
-            windows = ['all']
-            # Same windows as PredictionsEvaluator._process_file.
-            if is_early_closing_time(record_time) or is_early_trade(record_time):
-                windows.append('early_trade')
-            if is_first_five_minutes_of_closing_time(record_time):
-                windows.append('very_early_trade')
-
-            records.append({
-                'expiration_date': row[EXPIRATION_DATE_COLUMN],
-                'right': row['right'],
-                'probability': probability,
-                'hit_stop_loss': hit_stop_loss == 'True',
-                'estimated_sell_price': float(row['estimated_sell_price']),
-                'stop_loss': float(row['stop_loss']),
-                'expected_profit': float(row['expected_profit']),
-                'minutes_to_expiration': int(row['minutes_to_expiration']),
-                'windows': windows,
-            })
-
-    print(f"Read {len(records)} evaluated record(s) from {predictions_csv}")
-    for reason, count in skipped.items():
-        print(f"  skipped {count} row(s) {reason}")
-    return records
 
 
 def write_tsv(path, header, rows):
@@ -163,33 +112,27 @@ def build_probability_buckets(window_records, expiration_dates, window_dir):
 
 
 def build_quantiles(window_records, expiration_dates, window_dir):
-    """quantiles_<n>.csv of one window, for every n in QUANTILE_DIVISIONS, and the histogram_<right>.csv
-    files the evaluator keeps adding to."""
-    histograms = {right: PredictionsEvaluator._empty_histogram() for right in RIGHTS}
+    """quantiles_<n>.csv of one window, for every n in QUANTILE_DIVISIONS."""
+    records_so_far = {right: [] for right in RIGHTS}
     rows = {number_of_quantiles: [] for number_of_quantiles in QUANTILE_DIVISIONS}
     for expiration_date in expiration_dates:
         for right in RIGHTS:
-            for record in window_records:
-                if record['expiration_date'] == expiration_date and record['right'] == right:
-                    PredictionsEvaluator._add_to_histogram(
-                        histograms[right], record['probability'], record['hit_stop_loss'],
-                        record['estimated_sell_price'], record['stop_loss'], record['minutes_to_expiration'])
+            records_so_far[right].extend(record for record in window_records
+                                         if record['expiration_date'] == expiration_date and record['right'] == right)
             for number_of_quantiles in QUANTILE_DIVISIONS:
-                for group_values in PredictionsEvaluator.quantile_values(number_of_quantiles, histograms[right]):
+                for group_values in PredictionsEvaluator.quantile_values(number_of_quantiles, records_so_far[right]):
                     rows[number_of_quantiles].append([expiration_date, right] + group_values)
 
     for number_of_quantiles, quantile_rows in rows.items():
         write_tsv(os.path.join(window_dir, f"quantiles_{number_of_quantiles}.csv"), QUANTILES_FILE_COLUMNS,
                   quantile_rows)
-    for right in RIGHTS:
-        histogram_path = os.path.join(window_dir, f"histogram_{right}.csv")
-        PredictionsEvaluator.write_histogram(histogram_path, histograms[right])
-        print(f"Wrote the {right} histogram ({int(histograms[right]['prediction_count'].sum())} prediction(s)) "
-              f"to {histogram_path}")
 
 
 def rebuild(predictions_csv=ALL_PREDICTIONS_CSV, output_dir=NEXT_GENERATION_DIR):
-    records = load_evaluated_records(predictions_csv)
+    records, skipped = load_evaluated_records(predictions_csv)
+    print(f"Read {len(records)} evaluated record(s) from {predictions_csv}")
+    for reason, count in skipped.items():
+        print(f"  skipped {count} row(s) {reason}")
     if not records:
         print("No evaluated records, nothing to build")
         return
