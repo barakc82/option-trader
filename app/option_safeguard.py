@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 # Minimum seconds between two "Watching the current price of" log lines for the same option.
 WATCHING_LOG_INTERVAL_SECONDS = 0.4
+# Minimum seconds between two "Should consider buying ES hedge" log lines for the same option and ES option.
+ES_HEDGE_LOG_INTERVAL_SECONDS = 1
 
 
 class OptionSafeguard:
@@ -50,6 +52,7 @@ class OptionSafeguard:
             self.last_run_end_time = 0
             self.last_skipping_log_times = {}
             self.last_watching_log_times = {}
+            self.last_es_hedge_log_times = {}
             self._initialized = True
 
     async def run(self):
@@ -211,7 +214,8 @@ class OptionSafeguard:
                 spot_price = self.index_price_manager.get_spot_price()
                 risk_free_rate = self.market_data_fetcher.get_cached_risk_free_rate()
                 distance_to_stop = calculate_distance_to_stop(option, option.ticker, stop_loss, spot_price, risk_free_rate)
-                logger.info(f"Watching the current price of {get_option_name(option)}: {current_price:.2f}, stop loss is at {stop_loss:.2f}, distance to stop is {distance_to_stop:.1f}")
+                logger.info(f"Watching the current price of {get_option_name(option)}: {current_price:.2f}, stop loss is at {stop_loss:.2f}, distance to stop is {distance_to_stop:.1f}, "
+                            f"{self._describe_es_option_prices(es_options)}")
                 self.last_watching_log_times[option.conId] = now
 
         if current_price < stop_loss or math.isnan(current_price):
@@ -295,5 +299,8 @@ class OptionSafeguard:
             if es_ticker:
                 es_current_price = es_ticker.marketPrice()
                 if not math.isnan(es_current_price) and es_current_price > stop_loss:
-                    logger.warning(f"Should consider buying ES hedge {es_option.strike}, since the ask value of "
-                                   f"{get_option_name(option)} is unfair, and the fair price is above the stop loss")
+                    log_key = (option.conId, es_option.conId)
+                    if now - self.last_es_hedge_log_times.get(log_key, 0) >= ES_HEDGE_LOG_INTERVAL_SECONDS:
+                        logger.warning(f"Should consider buying ES hedge {es_option.strike}, since the ask value of "
+                                       f"{get_option_name(option)} is unfair, and the fair price is above the stop loss")
+                        self.last_es_hedge_log_times[log_key] = now
