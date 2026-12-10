@@ -219,13 +219,25 @@ class OptionSafeguard:
 
         if not high_limit_buy_trade:
             if current_price > stop_loss:
-                logger.info(f"Creating missing limit order for {get_option_name(option)}, limit: {stop_loss:.2f}, current price: {current_price:.2f}")
+                logger.info(f"Creating missing limit order for {get_option_name(option)}, limit: {stop_loss:.2f}, current price: {current_price:.2f}, "
+                            f"{self._describe_es_option_prices(es_options)}")
                 self.last_skipping_log_times[option.conId] = time.time()
-                await self.trading_bot.close_short_option_position(position, limit=stop_loss)
+                trade = await self.trading_bot.close_short_option_position(position, limit=stop_loss)
+                self.last_modification_times[trade.order.orderId] = time.time()
                 self._log_close_event(option, stop_loss, stop_loss_per_option)
             return
 
         await self.handle_high_limit_buy_trade(high_limit_buy_trade, position, stop_loss_per_option)
+
+    def _describe_es_option_prices(self, es_options):
+        if not es_options:
+            return "no matching ES options"
+        descriptions = []
+        for es_option in es_options:
+            es_ticker = self.market_data_fetcher.get_ticker(es_option)
+            es_ask = es_ticker.ask if es_ticker else float('nan')
+            descriptions.append(f"{get_es_option_name(es_option)} ask: {es_ask}")
+        return ", ".join(descriptions)
 
     async def handle_high_limit_buy_trade(self, high_limit_buy_trade: Trade, position,
                                           stop_loss_per_option: float):

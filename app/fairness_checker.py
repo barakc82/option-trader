@@ -11,7 +11,11 @@ MIN_PRICE_THRESHOLD = 1
 # Minimum seconds between two _validate_alt_ticker log lines for the same option.
 ALT_TICKER_LOG_INTERVAL_SECONDS = 1
 # Minimum seconds between two "Checking option" log lines for the same option.
-CHECKING_OPTION_LOG_INTERVAL_SECONDS = 60
+CHECKING_OPTION_LOG_INTERVAL_SECONDS = 1
+# Minimum seconds between two check_using_other_monitored_options log lines for the same option.
+OTHER_MONITORED_OPTIONS_LOG_INTERVAL_SECONDS = 1
+# Minimum seconds between two "both ES tickers are invalid" log lines for the same option.
+INVALID_ES_TICKERS_LOG_INTERVAL_SECONDS = 1
 
 
 class FairnessChecker:
@@ -34,6 +38,8 @@ class FairnessChecker:
             self.last_no_es_option_log_times = {}
             self.last_alt_ticker_log_times = {}
             self.last_checking_option_log_times = {}
+            self.last_other_monitored_options_log_times = {}
+            self.last_invalid_es_tickers_log_times = {}
             self._initialized = True
 
     def load_config(self):
@@ -91,6 +97,10 @@ class FairnessChecker:
                 return UNFAIRNESS_DETECTED
 
         if not is_lower_ticker_valid and not is_upper_ticker_valid:
+            now = time.time()
+            if now - self.last_invalid_es_tickers_log_times.get(option.conId, 0) >= INVALID_ES_TICKERS_LOG_INTERVAL_SECONDS:
+                logger.error(f"Unfairness not detected for {get_option_name(option)} as both ES tickers are invalid")
+                self.last_invalid_es_tickers_log_times[option.conId] = now
             return UNFAIRNESS_NOT_DETECTED
 
         if not is_lower_ticker_valid:
@@ -136,14 +146,14 @@ class FairnessChecker:
         if not alt_ticker:
             if self._should_log_alt_ticker(option):
                 logger.info(f"Matching {alt_type} ticker for {get_option_name(option)} ({alt_name}) not found in tickers cache. "
-                            f"Invalidating subscription in SubscriptionManager. Unfairness is not detected")
+                            f"Invalidating subscription in SubscriptionManager")
             self.subscription_manager.invalidate_key(option)
             return False
 
         if math.isnan(alt_ticker.ask) or alt_ticker.ask <= 0:
             if self._should_log_alt_ticker(option):
                 logger.info(f"Matching {alt_type} ticker for {get_option_name(option)} ({alt_name}) has an invalid ask value: "
-                            f"{alt_ticker.ask}. Unfairness is not detected")
+                            f"{alt_ticker.ask}")
             return False
 
         return True
@@ -164,8 +174,23 @@ class FairnessChecker:
                and not math.isnan(ticker.ask) and ticker.ask > 0
         ]
         if not riskier_tickers:
+            if self._should_log_other_monitored_options(option):
+                logger.info(f"Unfairness not detected for {get_option_name(option)} as no riskier tickers were available")
             return FAILED, UNFAIRNESS_NOT_DETECTED
         for ticker in riskier_tickers:
             if option.ticker.ask > ticker.ask * (1 + MAX_DEVIATION):
+                if self._should_log_other_monitored_options(option):
+                    logger.info(f"Unfair ask for {get_option_name(option)} against {get_option_name(ticker.contract)}: "
+                        f"SPX Ask: {option.ticker.ask}, riskier SPX ask: {ticker.ask:.2f}")
                 return SUCCESS, UNFAIRNESS_DETECTED
+        if self._should_log_other_monitored_options(option):
+            logger.info(f"Unfairness not detected for {get_option_name(option)} after comparing against {len(riskier_tickers)} riskier tickers")
         return SUCCESS, UNFAIRNESS_NOT_DETECTED
+
+    def _should_log_other_monitored_options(self, option):
+        """At most one check_using_other_monitored_options log line per option every OTHER_MONITORED_OPTIONS_LOG_INTERVAL_SECONDS."""
+        now = time.time()
+        if now - self.last_other_monitored_options_log_times.get(option.conId, 0) < OTHER_MONITORED_OPTIONS_LOG_INTERVAL_SECONDS:
+            return False
+        self.last_other_monitored_options_log_times[option.conId] = now
+        return True
