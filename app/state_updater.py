@@ -182,6 +182,7 @@ class StateUpdater:
         contract_id_to_delta = {}
         subscription_manager = SubscriptionManager()
         position_initial_state_map = PositionsManager().position_initial_state_map
+        contract_id_to_position_data = PositionsManager().contract_id_to_position_data
         is_reg_hours = is_regular_hours()
         indices_difference = self.market_data_fetcher.calculate_spx_es_difference()
         spot_price = self.market_data_fetcher.get_spx_price() if is_reg_hours else self.market_data_fetcher.get_es_price() + indices_difference
@@ -205,12 +206,14 @@ class StateUpdater:
                 distance_to_stop = round(distance_to_stop, distance_to_stop_roundness)
 
             position_date = await self.extract_date_string(option)
+            position_data = contract_id_to_position_data.get(option.conId)
             pos_data = {
                 'right': option.right, 'strike': option.strike, 'quantity': position.position,
                 'date': position_date,
                 'delta': delta, 'market_price': str(market_price) if not math.isnan(market_price) else '',
                 'stop_loss': stop_loss,
                 'distance_to_stop': distance_to_stop if distance_to_stop and not math.isnan(distance_to_stop) else '',
+                'ml_derived_count': position_data.ml_derived_count if position_data else 0,
             }
 
             es_options = subscription_manager.spx_to_es_map.get(option.conId)
@@ -270,7 +273,6 @@ class StateUpdater:
                 })
         state['position_initial_states'] = sorted(position_initial_states, key=lambda x: (x['right'], x['date'], x['strike']))
         # Only the data of positions that are still held; entries of closed/expired positions are dropped.
-        contract_id_to_position_data = PositionsManager().contract_id_to_position_data
         state['position_data'] = [asdict(contract_id_to_position_data[position.contract.conId])
                                   for position in positions
                                   if position.contract.conId in contract_id_to_position_data]
