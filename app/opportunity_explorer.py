@@ -185,20 +185,22 @@ class OpportunityExplorer:
         target_delta = await target_delta_calculator.calculate_target_delta('C')
 
         call_option, is_ml_derived, slots_limit = await self.find_call_candidate(call_options, target_delta)
+
         if not call_option:
             return SellOptionResult()
-        self.add_candidate_progress_entry('C', f"Checking candidate option {get_option_name(call_option)}")
+        ml_suffix = " (ML)" if is_ml_derived else ""
+        self.add_candidate_progress_entry('C', f"Checking candidate option {get_option_name(call_option)}{ml_suffix}")
 
         estimated_sell_price = self.price_estimator.estimate_sell_price(call_option)
         if estimated_sell_price < 0:
-            self.report_candidate_failure('C', f"Failed to estimate the selling price of {get_option_name(call_option)}",
-                                          logging.ERROR)
+            self.report_candidate_log_entry('C', f"Failed to estimate the selling price of {get_option_name(call_option)}",
+                                            logging.ERROR)
             return SellOptionResult()
         self.price_levels_manager.update_last_option_price(estimated_sell_price, 'C', is_ml_derived)
 
         stop_loss_per_option = self.max_loss_calculator.calculate_max_loss('C')
         if stop_loss_per_option < estimated_sell_price:
-            self.report_candidate_failure(
+            self.report_candidate_log_entry(
                 'C', f"Failed to sell {get_option_name(call_option)} since the acceptable loss ({stop_loss_per_option:2f})"
                      f" is smaller than the option price ({estimated_sell_price})")
             return SellOptionResult()
@@ -328,7 +330,7 @@ class OpportunityExplorer:
         logger.info(f"Testing sell capacity for {get_option_name(call_option)}")
         max_options = await self.net_worth_calculator.calculate_max_options_for_market_rise(call_option)
         if not max_options:
-            self.report_candidate_failure('C', f"Failed to sell {get_option_name(call_option)} due to projected exposure fee")
+            self.report_candidate_log_entry('C', f"Failed to sell {get_option_name(call_option)} due to projected exposure fee")
         return max_options
 
     def add_candidate_progress_entry(self, right, title):
@@ -342,7 +344,7 @@ class OpportunityExplorer:
         del entries[:-MAX_CANDIDATE_PROGRESS_ENTRIES]
         self.current_candidate_entry[right] = entry
 
-    def report_candidate_failure(self, right, text, log_level=logging.WARNING):
+    def report_candidate_log_entry(self, right, text, log_level=logging.WARNING):
         """Logs text and appends it, with its time, to the log of right's current candidate
         entry."""
         if log_level:
@@ -369,7 +371,7 @@ class OpportunityExplorer:
         target_delta = position_initial_state.target_delta
         delta = get_delta_for_sell(option.ticker)
         if delta > target_delta and not position_initial_state.is_ml_derived:
-            self.report_candidate_failure(option.right, f"Failed to sell {get_option_name(option)} since the delta "
+            self.report_candidate_log_entry(option.right, f"Failed to sell {get_option_name(option)} since the delta "
                                                         f"has risen to {delta:.3f}, beyond the target delta of "
                                                         f"{target_delta:.3f}")
             result = SellOptionResult()
@@ -396,12 +398,12 @@ class OpportunityExplorer:
                 self.pending_trades_manager.notify_ml_derived_option_sell_submitted(option)
         elif result.required_initial_margin:
             missing_sum = abs(result.required_initial_margin - result.initial_margin_after)
-            self.report_candidate_failure(option.right,
-                                          text=f"Failed to sell {quantity} options of {get_option_name(option)} because "
+            self.report_candidate_log_entry(option.right,
+                                            text=f"Failed to sell {quantity} options of {get_option_name(option)} because "
                                                f"the required equity is missing {missing_sum:.0f}")
         elif result.no_option_above_minimal_sell_price:
-            self.report_candidate_failure(option.right,
-                                          text=f"Failed to sell {quantity} options of {get_option_name(option)} because "
+            self.report_candidate_log_entry(option.right,
+                                            text=f"Failed to sell {quantity} options of {get_option_name(option)} because "
                                                f"the estimated sell price is below the minimum sell price")
         return result
 
@@ -420,18 +422,19 @@ class OpportunityExplorer:
         put_option, is_ml_derived, slots_limit = await self.find_put_candidate(put_options, target_delta)
         if not put_option:
             return SellOptionResult()
-        self.add_candidate_progress_entry('P', f"Checking candidate option {get_option_name(put_option)}")
+        ml_suffix = " (ML)" if is_ml_derived else ""
+        self.add_candidate_progress_entry('P', f"Checking candidate option {get_option_name(put_option)}{ml_suffix}")
 
         estimated_sell_price = self.price_estimator.estimate_sell_price(put_option)
         if estimated_sell_price < 0:
-            self.report_candidate_failure('P', f"Failed to estimate the selling price of {get_option_name(put_option)}",
-                                          logging.ERROR)
+            self.report_candidate_log_entry('P', f"Failed to estimate the selling price of {get_option_name(put_option)}",
+                                            logging.ERROR)
             return SellOptionResult()
         self.price_levels_manager.update_last_option_price(estimated_sell_price, 'P', is_ml_derived)
 
         stop_loss_per_option = self.max_loss_calculator.calculate_max_loss('P')
         if stop_loss_per_option < estimated_sell_price:
-            self.report_candidate_failure(
+            self.report_candidate_log_entry(
                 'P', f"Failed to sell {get_option_name(put_option)} since the acceptable loss ({stop_loss_per_option}) "
                      f"is smaller than the option price ({estimated_sell_price})")
             return SellOptionResult()
@@ -532,7 +535,7 @@ class OpportunityExplorer:
         logger.info(f"Testing sell capacity for {get_option_name(put_option)}")
         max_options = await self.net_worth_calculator.calculate_max_options_for_market_drop(put_option)
         if not max_options:
-            self.report_candidate_failure('P', f"Failed to sell {get_option_name(put_option)} due to projected exposure fee")
+            self.report_candidate_log_entry('P', f"Failed to sell {get_option_name(put_option)} due to projected exposure fee")
         return max_options
 
     async def handle_put_sell_failure(self, put_option, sell_option_result, put_options, open_trades):
