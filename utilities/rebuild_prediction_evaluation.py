@@ -36,9 +36,9 @@ from app.predictions_evaluator import (
     ALL_PREDICTIONS_CSV, BUCKET_LOWER_BOUNDS, QUANTILE_DIVISIONS, QUANTILES_FILE_COLUMNS, RIGHTS, WINDOWS,
     PredictionsEvaluator, aggregated_bucket_columns, aggregated_bucket_values, load_evaluated_records,
 )
-from utilities.utils import PREDICTION_EVALUATION_DIR
+from utilities.utils import UNLIMITED_PREDICTION_EVALUATION_DIR
 
-NEXT_GENERATION_DIR = os.path.join(PREDICTION_EVALUATION_DIR, 'next_generation')
+NEXT_GENERATION_DIR = os.path.join(UNLIMITED_PREDICTION_EVALUATION_DIR, 'next_generation')
 
 
 def write_tsv(path, header, rows):

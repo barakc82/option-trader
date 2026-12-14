@@ -58,6 +58,12 @@ CACHED_JSON_PATH = 'cache/state.json'
 SUPERVISOR_JSON_PATH = 'shared/supervisor_state.json'
 OPTION_TRADER_CONFIG_PATH = 'config/option_trader_config.json'
 PREDICTION_EVALUATION_DIR = 'cache/prediction_evaluation'
+# The predictions StrikeFinder logs for evaluation, and everything PredictionsEvaluator
+# derives from them (averages, percentage buckets, quantiles, predictions.csv).
+UNLIMITED_PREDICTION_EVALUATION_DIR = f'{PREDICTION_EVALUATION_DIR}/unlimited'
+# The predictions StrikeFinder logs for evaluation when the scan's max delta is given
+# explicitly rather than derived from the target delta.
+LIMITED_PREDICTION_EVALUATION_DIR = f'{PREDICTION_EVALUATION_DIR}/limited'
 
 SUCCESS = 0
 ERROR = 1

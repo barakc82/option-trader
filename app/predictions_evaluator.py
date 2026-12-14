@@ -11,25 +11,57 @@ from datetime import datetime, timezone
 
 
 from utilities.utils import new_york_timezone, REGULAR_HOURS_END_TIME, is_early_closing_time, is_early_trade, \
-    is_first_five_minutes_of_closing_time, ISRAEL_TIMEZONE, PREDICTION_EVALUATION_DIR
+    is_first_five_minutes_of_closing_time, ISRAEL_TIMEZONE, UNLIMITED_PREDICTION_EVALUATION_DIR, \
+    LIMITED_PREDICTION_EVALUATION_DIR
 from .market_data_fetcher import MarketDataFetcher
 
 logger = logging.getLogger(__name__)
 
-PREDICTIONS_CSV_PATTERN = f"{PREDICTION_EVALUATION_DIR}/predictions_*.csv"
-ALL_PREDICTIONS_CSV = f"{PREDICTION_EVALUATION_DIR}/predictions.csv"
-PREDICTION_AVERAGES_CSV_PATH = f"{PREDICTION_EVALUATION_DIR}/prediction_averages.csv"
-PERCENTAGE_BUCKETS_DIR = f"{PREDICTION_EVALUATION_DIR}/percentage_buckets"
-PROBABILITY_BUCKETS_CSV_PATH = f"{PERCENTAGE_BUCKETS_DIR}/all/probability_buckets.csv"
-EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH = f"{PERCENTAGE_BUCKETS_DIR}/early_trade/probability_buckets.csv"
-VERY_EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH = f"{PERCENTAGE_BUCKETS_DIR}/very_early_trade/probability_buckets.csv"
-QUANTILES_DIR = f"{PREDICTION_EVALUATION_DIR}/quantiles"
 # Analysis-time windows: every record, records sampled during early trade, and records
-# sampled in the first five minutes of closing time. Each has its own quantiles folder.
+# sampled in the first five minutes of closing time. Each has its own percentage buckets
+# and quantiles folder.
 WINDOWS = ('all', 'early_trade', 'very_early_trade')
-# After each processed expiration, every division in QUANTILE_DIVISIONS of every window gets
-# rows appended to its own file, quantiles_<n>.csv (see quantiles_csv_path): one per right
-# and equal-count quantile of all that right's evaluated predictions in ALL_PREDICTIONS_CSV.
+
+
+class EvaluationPaths:
+    """The files of one evaluation folder: the daily predictions_<expiry>.csv files
+    StrikeFinder logs into it, and every file PredictionsEvaluator derives from them."""
+
+    def __init__(self, base_dir):
+        self.base_dir = base_dir
+        self.name = os.path.basename(base_dir)
+        self.predictions_csv_pattern = f"{base_dir}/predictions_*.csv"
+        self.all_predictions_csv = f"{base_dir}/predictions.csv"
+        self.prediction_averages_csv = f"{base_dir}/prediction_averages.csv"
+        self.percentage_buckets_dir = f"{base_dir}/percentage_buckets"
+        self.quantiles_dir = f"{base_dir}/quantiles"
+        # {window: that window's probability buckets file}
+        self.probability_buckets_csv = {window: f"{self.percentage_buckets_dir}/{window}/probability_buckets.csv"
+                                        for window in WINDOWS}
+
+    def quantiles_csv(self, window, number_of_quantiles):
+        """The quantiles file of one window and division."""
+        return f"{self.quantiles_dir}/{window}/quantiles_{number_of_quantiles}.csv"
+
+
+UNLIMITED_EVALUATION_PATHS = EvaluationPaths(UNLIMITED_PREDICTION_EVALUATION_DIR)
+LIMITED_EVALUATION_PATHS = EvaluationPaths(LIMITED_PREDICTION_EVALUATION_DIR)
+# Every folder PredictionsEvaluator processes, each on its own.
+EVALUATION_PATHS = (UNLIMITED_EVALUATION_PATHS, LIMITED_EVALUATION_PATHS)
+
+# The unlimited folder's files: the Predictor's calibration and the rebuild utility read these.
+PREDICTIONS_CSV_PATTERN = UNLIMITED_EVALUATION_PATHS.predictions_csv_pattern
+ALL_PREDICTIONS_CSV = UNLIMITED_EVALUATION_PATHS.all_predictions_csv
+PREDICTION_AVERAGES_CSV_PATH = UNLIMITED_EVALUATION_PATHS.prediction_averages_csv
+PERCENTAGE_BUCKETS_DIR = UNLIMITED_EVALUATION_PATHS.percentage_buckets_dir
+PROBABILITY_BUCKETS_CSV_PATH = UNLIMITED_EVALUATION_PATHS.probability_buckets_csv['all']
+EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH = UNLIMITED_EVALUATION_PATHS.probability_buckets_csv['early_trade']
+VERY_EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH = UNLIMITED_EVALUATION_PATHS.probability_buckets_csv['very_early_trade']
+QUANTILES_DIR = UNLIMITED_EVALUATION_PATHS.quantiles_dir
+# After each processed expiration, every division in QUANTILE_DIVISIONS of every window of
+# that expiration's folder gets rows appended to its own file, quantiles_<n>.csv (see
+# EvaluationPaths.quantiles_csv): one per right and equal-count quantile of all that right's
+# evaluated predictions in the folder's predictions.csv.
 QUANTILE_DIVISIONS = (3, 4)
 QUANTILES_COLUMNS = ['results_date', 'bucket', 'min_probability', 'max_probability', 'mean_predicted',
                      'survival_rate', 'hits', 'samples']
@@ -41,15 +73,15 @@ AVERAGES_COLUMNS = ['expiration_date', 'right', 'average_expected_profit', 'aver
                     'profit_deviation']
 BUCKETS_COLUMNS = ['expiration_date', 'right', 'bucket_lower_bound', 'record_count',
                    'not_hit_stop_loss_probability']
-# Columns _append_to_all_predictions adds to every row of ALL_PREDICTIONS_CSV: the
+# Columns _append_to_all_predictions adds to every row of a folder's predictions.csv: the
 # expiration the record was evaluated for, and whether its stop loss was hit (True/False;
 # blank when the record could not be evaluated, e.g. no bars were found for its option).
 EXPIRATION_DATE_COLUMN = 'expiration_date'
 HIT_STOP_LOSS_COLUMN = 'hit_stop_loss'
 
 def quantiles_csv_path(window, number_of_quantiles):
-    """The quantiles file of one window and division."""
-    return f"{QUANTILES_DIR}/{window}/quantiles_{number_of_quantiles}.csv"
+    """The quantiles file of one window and division in the unlimited folder."""
+    return UNLIMITED_EVALUATION_PATHS.quantiles_csv(window, number_of_quantiles)
 
 
 def record_windows(record_time):
@@ -158,45 +190,52 @@ class PredictionsEvaluator:
             await asyncio.sleep(PROCESS_LOOP_INTERVAL_SECONDS)
 
     async def process_expired_prediction_files(self):
+        """Processes the expired predictions files of every folder in EVALUATION_PATHS, each
+        into that folder's own result files."""
         now_nyc = datetime.now(new_york_timezone)
-        processed_any_file = False
-        for csv_path in glob.glob(PREDICTIONS_CSV_PATTERN):
-            expiration_date_str = self._extract_expiration_date(csv_path)
-            if expiration_date_str is None:
-                continue
+        processed_unlimited_file = False
+        for paths in EVALUATION_PATHS:
+            for csv_path in glob.glob(paths.predictions_csv_pattern):
+                expiration_date_str = self._extract_expiration_date(csv_path)
+                if expiration_date_str is None:
+                    continue
 
-            try:
-                expiration_date = datetime.strptime(expiration_date_str, '%Y%m%d').date()
-            except ValueError:
-                logger.warning(f"PredictionsEvaluator: Could not parse expiration date from {csv_path}")
-                continue
+                try:
+                    expiration_date = datetime.strptime(expiration_date_str, '%Y%m%d').date()
+                except ValueError:
+                    logger.warning(f"PredictionsEvaluator: Could not parse expiration date from {csv_path}")
+                    continue
 
-            regular_hours_end = new_york_timezone.localize(datetime.combine(expiration_date, REGULAR_HOURS_END_TIME))
-            if now_nyc <= regular_hours_end:
-                continue
+                regular_hours_end = new_york_timezone.localize(datetime.combine(expiration_date, REGULAR_HOURS_END_TIME))
+                if now_nyc <= regular_hours_end:
+                    continue
 
-            evaluated_rows = await self._process_file(csv_path, expiration_date_str)
-            if evaluated_rows is not None:
-                processed_any_file = True
-                self._append_to_all_predictions(csv_path, evaluated_rows, expiration_date_str)
-                self._log_quantiles(expiration_date_str)
-                os.remove(csv_path)
-                logger.info(f"PredictionsEvaluator: Deleted {csv_path} after processing")
+                evaluated_rows = await self._process_file(csv_path, expiration_date_str, paths)
+                if evaluated_rows is not None:
+                    if paths is UNLIMITED_EVALUATION_PATHS:
+                        processed_unlimited_file = True
+                    self._append_to_all_predictions(csv_path, evaluated_rows, expiration_date_str,
+                                                    paths.all_predictions_csv)
+                    self._log_quantiles(expiration_date_str, paths)
+                    os.remove(csv_path)
+                    logger.info(f"PredictionsEvaluator: Deleted {csv_path} after processing")
 
-        if processed_any_file:
+        # The calibration reads only the unlimited folder's aggregated buckets.
+        if processed_unlimited_file:
             # The aggregated bucket files just got new rows, so the predictor's calibration
             # corrections are stale. Imported here: predictor imports this module.
             from .predictor import Predictor
             Predictor().load_calibration_corrections()
 
     @staticmethod
-    def _append_to_all_predictions(csv_path, evaluated_rows, expiration_date_str):
+    def _append_to_all_predictions(csv_path, evaluated_rows, expiration_date_str, all_predictions_csv):
         """Appends evaluated_rows (every row of csv_path, in file order, as _process_file
-        returned them) to ALL_PREDICTIONS_CSV with csv_path's columns plus
-        EXPIRATION_DATE_COLUMN and HIT_STOP_LOSS_COLUMN, so that the whole evaluation can be
-        rebuilt from that one file (utilities/rebuild_prediction_evaluation.py).
+        returned them) to all_predictions_csv (the predictions.csv of csv_path's folder) with
+        csv_path's columns plus EXPIRATION_DATE_COLUMN and HIT_STOP_LOSS_COLUMN, so that the
+        whole evaluation can be rebuilt from that one file
+        (utilities/rebuild_prediction_evaluation.py).
 
-        When ALL_PREDICTIONS_CSV doesn't exist yet, it is created with a header first. When
+        When all_predictions_csv doesn't exist yet, it is created with a header first. When
         its header lacks some of these columns (it was written before they were added), it
         is rewritten first with the missing columns added, blank in its existing rows."""
         with open(csv_path, 'r', newline='') as f:
@@ -205,12 +244,12 @@ class PredictionsEvaluator:
             return
         columns = file_columns + [c for c in (EXPIRATION_DATE_COLUMN, HIT_STOP_LOSS_COLUMN) if c not in file_columns]
 
-        os.makedirs(os.path.dirname(ALL_PREDICTIONS_CSV), exist_ok=True)
-        write_header = not os.path.exists(ALL_PREDICTIONS_CSV)
+        os.makedirs(os.path.dirname(all_predictions_csv), exist_ok=True)
+        write_header = not os.path.exists(all_predictions_csv)
         if not write_header:
-            columns = PredictionsEvaluator._extend_all_predictions_columns(columns)
+            columns = PredictionsEvaluator._extend_all_predictions_columns(columns, all_predictions_csv)
 
-        with open(ALL_PREDICTIONS_CSV, 'a', newline='') as f:
+        with open(all_predictions_csv, 'a', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=columns, delimiter='\t', restval='', extrasaction='ignore')
             if write_header:
                 writer.writeheader()
@@ -218,15 +257,15 @@ class PredictionsEvaluator:
                 hit_stop_loss = row.get(HIT_STOP_LOSS_COLUMN)
                 writer.writerow({**row, EXPIRATION_DATE_COLUMN: expiration_date_str,
                                  HIT_STOP_LOSS_COLUMN: '' if hit_stop_loss is None else bool(hit_stop_loss)})
-        logger.info(f"PredictionsEvaluator: Appended {len(evaluated_rows)} row(s) of {csv_path} to {ALL_PREDICTIONS_CSV}")
+        logger.info(f"PredictionsEvaluator: Appended {len(evaluated_rows)} row(s) of {csv_path} to {all_predictions_csv}")
 
     @staticmethod
-    def _extend_all_predictions_columns(columns):
-        """Returns the columns to append to the existing ALL_PREDICTIONS_CSV with: its own
+    def _extend_all_predictions_columns(columns, all_predictions_csv):
+        """Returns the columns to append to the existing all_predictions_csv with: its own
         header's columns, followed by those of columns that it lacks. When it lacks any, the
         file is first rewritten (to a temporary file that is then swapped in) with them added
         to its header and left blank in its existing rows."""
-        with open(ALL_PREDICTIONS_CSV, 'r', newline='') as f:
+        with open(all_predictions_csv, 'r', newline='') as f:
             reader = csv.DictReader(f, delimiter='\t')
             existing_columns = list(reader.fieldnames or [])
             missing_columns = [c for c in columns if c not in existing_columns]
@@ -235,13 +274,13 @@ class PredictionsEvaluator:
             existing_rows = list(reader)
 
         extended_columns = existing_columns + missing_columns
-        temporary_path = f"{ALL_PREDICTIONS_CSV}.tmp"
+        temporary_path = f"{all_predictions_csv}.tmp"
         with open(temporary_path, 'w', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=extended_columns, delimiter='\t', restval='')
             writer.writeheader()
             writer.writerows(existing_rows)
-        os.replace(temporary_path, ALL_PREDICTIONS_CSV)
-        logger.info(f"PredictionsEvaluator: Added the column(s) {missing_columns} to {ALL_PREDICTIONS_CSV} "
+        os.replace(temporary_path, all_predictions_csv)
+        logger.info(f"PredictionsEvaluator: Added the column(s) {missing_columns} to {all_predictions_csv} "
                     f"(blank in its {len(existing_rows)} existing row(s))")
         return extended_columns
 
@@ -253,7 +292,7 @@ class PredictionsEvaluator:
             return None
         return filename[len(prefix):-len(suffix)]
 
-    async def _process_file(self, csv_path, expiration_date_str):
+    async def _process_file(self, csv_path, expiration_date_str, paths):
         """Groups every sampled record in csv_path by (strike, right) -- the
         same option can appear many times, once per sampling pass during the
         day -- sorted by minutes_to_expiration. For each (strike, right)
@@ -263,13 +302,13 @@ class PredictionsEvaluator:
         to decide whether the stop loss was hit: realized_profit is
         estimated_sell_price if not, or estimated_sell_price - stop_loss if
         it was. Finally averages realized_profit across every record in the
-        file.
+        file. The averages and buckets are written to the files of paths (csv_path's folder).
 
         Returns every row of csv_path, in file order, each evaluated one carrying max_high,
         hit_stop_loss and realized_profit; or None when no record could be evaluated (then
         nothing is logged)."""
 
-        logger.info(f"Processing predictions for {expiration_date_str}")
+        logger.info(f"Processing the {paths.name} predictions for {expiration_date_str}")
         grouped = {}
         with open(csv_path, 'r', newline='') as f:
             rows = list(csv.DictReader(f, delimiter='\t'))
@@ -372,11 +411,13 @@ class PredictionsEvaluator:
 
         average_realized_profit = round(sum(realized_profits) / len(realized_profits), 3)
         average_expected_profit = round(sum(expected_profits) / len(expected_profits), 3)
-        self._log_averages(expiration_date_str, expected_profits_of_right, realized_profits_of_right)
-        self._log_buckets(PROBABILITY_BUCKETS_CSV_PATH, expiration_date_str, bucket_record_counts, bucket_hit_counts)
-        self._log_buckets(EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH, expiration_date_str,
+        self._log_averages(paths.prediction_averages_csv, expiration_date_str, expected_profits_of_right,
+                           realized_profits_of_right)
+        self._log_buckets(paths.probability_buckets_csv['all'], expiration_date_str, bucket_record_counts,
+                          bucket_hit_counts)
+        self._log_buckets(paths.probability_buckets_csv['early_trade'], expiration_date_str,
                           early_closing_bucket_record_counts, early_closing_bucket_hit_counts)
-        self._log_buckets(VERY_EARLY_TRADE_PROBABILITY_BUCKETS_CSV_PATH, expiration_date_str,
+        self._log_buckets(paths.probability_buckets_csv['very_early_trade'], expiration_date_str,
                           very_early_closing_bucket_record_counts, very_early_closing_bucket_hit_counts)
 
         logger.info(f"PredictionsEvaluator: Processed {csv_path} into {len(grouped)} strike/right group(s); "
@@ -395,18 +436,19 @@ class PredictionsEvaluator:
         return record_time.astimezone(new_york_timezone)
 
     @staticmethod
-    def _log_quantiles(expiration_date_str):
+    def _log_quantiles(expiration_date_str, paths):
         """For every window and division in QUANTILE_DIVISIONS, appends to its quantiles file
-        (quantiles_csv_path, QUANTILES_FILE_COLUMNS) the quantiles of each right's evaluated
-        predictions in the whole ALL_PREDICTIONS_CSV (see load_evaluated_records), under
+        in paths (paths.quantiles_csv, QUANTILES_FILE_COLUMNS) the quantiles of each right's
+        evaluated predictions in the whole paths.all_predictions_csv (see
+        load_evaluated_records), under
         results_date expiration_date_str: per right, the predictions ordered by predicted
         probability split into groups of (as near as possible) equal size, one row per group
         with its probability range, mean predicted probability, observed survival rate,
         stop-loss hits and sample count. A right without predictions gets no rows. Nothing
         is written to a quantiles file with a different header (see _has_header)."""
-        if not os.path.exists(ALL_PREDICTIONS_CSV):
+        if not os.path.exists(paths.all_predictions_csv):
             return
-        records, _ = load_evaluated_records(ALL_PREDICTIONS_CSV)
+        records, _ = load_evaluated_records(paths.all_predictions_csv)
         for window in WINDOWS:
             records_of_right = {right: [record for record in records
                                         if window in record['windows'] and record['right'] == right]
@@ -415,7 +457,7 @@ class PredictionsEvaluator:
                 continue
 
             for number_of_quantiles in QUANTILE_DIVISIONS:
-                quantiles_file = quantiles_csv_path(window, number_of_quantiles)
+                quantiles_file = paths.quantiles_csv(window, number_of_quantiles)
                 if not PredictionsEvaluator._has_header(quantiles_file, QUANTILES_FILE_COLUMNS):
                     continue
                 os.makedirs(os.path.dirname(quantiles_file), exist_ok=True)
@@ -429,7 +471,7 @@ class PredictionsEvaluator:
                                                                                  records_of_right[right]):
                             writer.writerow([expiration_date_str, right] + group_values)
             counts = ', '.join(f"{right}: {len(records_of_right[right])}" for right in RIGHTS)
-            logger.info(f"Logged the quantiles of the {window} window ({counts} prediction(s)) for "
+            logger.info(f"Logged the {paths.name} quantiles of the {window} window ({counts} prediction(s)) for "
                         f"{expiration_date_str}")
 
     @staticmethod
@@ -466,15 +508,16 @@ class PredictionsEvaluator:
         return values
 
     @staticmethod
-    def _log_averages(expiration_date_str, expected_profits_of_right, realized_profits_of_right):
-        """For each right with evaluated records, one row (AVERAGES_COLUMNS) with its average
-        expected profit, average realized profit and their difference. Both arguments are
-        keyed by right. Nothing is written when PREDICTION_AVERAGES_CSV_PATH has a different
-        header (see _has_header)."""
-        if not PredictionsEvaluator._has_header(PREDICTION_AVERAGES_CSV_PATH, AVERAGES_COLUMNS):
+    def _log_averages(averages_csv, expiration_date_str, expected_profits_of_right, realized_profits_of_right):
+        """For each right with evaluated records, one row (AVERAGES_COLUMNS) of averages_csv
+        with its average expected profit, average realized profit and their difference. Both
+        profit arguments are keyed by right. Nothing is written when averages_csv has a
+        different header (see _has_header)."""
+        if not PredictionsEvaluator._has_header(averages_csv, AVERAGES_COLUMNS):
             return
-        write_header = not os.path.exists(PREDICTION_AVERAGES_CSV_PATH)
-        with open(PREDICTION_AVERAGES_CSV_PATH, 'a', newline='') as f:
+        os.makedirs(os.path.dirname(averages_csv), exist_ok=True)
+        write_header = not os.path.exists(averages_csv)
+        with open(averages_csv, 'a', newline='') as f:
             writer = csv.writer(f, delimiter='	')
             if write_header:
                 writer.writerow(AVERAGES_COLUMNS)
@@ -499,6 +542,7 @@ class PredictionsEvaluator:
         utilities/rebuild_prediction_evaluation.py and copy them in place."""
         if not PredictionsEvaluator._has_header(log_file, BUCKETS_COLUMNS):
             return
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
         write_header = not os.path.exists(log_file)
         with open(log_file, 'a', newline='') as f:
             writer = csv.writer(f, delimiter='	')

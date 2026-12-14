@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from datetime import datetime
 from ib_insync import Position
 from utilities.utils import get_option_name, new_york_timezone, OPTION_TRADER_CONFIG_PATH, ISRAEL_TIMEZONE, \
-    PREDICTION_EVALUATION_DIR, is_switched_to_overnight_trading, is_after_hours, is_five_minutes_before_closing_time
+    UNLIMITED_PREDICTION_EVALUATION_DIR, LIMITED_PREDICTION_EVALUATION_DIR, is_switched_to_overnight_trading, is_after_hours, is_five_minutes_before_closing_time
 from utilities.ib_utils import (extract_ask, get_delta, get_delta_for_sell, get_individual_deltas, get_model_gamma,
                                  get_model_vega, get_model_theta, get_minutes_to_expiration, get_distance_to_strike_pct,
                                  get_model_iv, calculate_expected_profit)
@@ -278,12 +278,23 @@ class StrikeFinder:
                         f"(limit {max_delta})")
         return best
 
-    def _log_best_expected_profit_option(self, target_delta, right):
+    def _log_best_expected_profit_option(self, target_delta, right, max_delta=None):
+
+        """Logs the best expected-profit option of the scanned block among options whose max
+        delta is at most max_delta, and records it for evaluation. Without max_delta, the
+        limit is 9 x target_delta and the record goes to the unlimited evaluation folder;
+        with it, the record goes to the limited one."""
         options = list(self.middle_fetched_block[right])
         if self._is_recently_updated(self.edge_fetched_block_last_update_time.get(right)):
             options += self.edge_fetched_block[right]
 
-        max_delta = target_delta * 9
+        if max_delta is None:
+            max_delta = target_delta * 9
+            evaluation_dir = UNLIMITED_PREDICTION_EVALUATION_DIR
+            scan_label = "unlimited"
+        else:
+            evaluation_dir = LIMITED_PREDICTION_EVALUATION_DIR
+            scan_label = "limited"
         best = self._find_max_expected_profit_option(options, right, net_liquidation_value=None,
                                                      should_use_calibration=False, max_delta=max_delta)
         if best is None:
@@ -297,7 +308,8 @@ class StrikeFinder:
                            - best.expected_profit ** 2)
 
         max_delta_str = f"{best.max_delta:.3f}" if best.max_delta is not None else "n/a"
-        logger.info(f"Best expected-profit {right} option in the scanned block: {get_option_name(best.option)}, "
+        logger.info(f"Best expected-profit {right} option in the scanned block "
+                    f"({scan_label}, max delta limit {max_delta:.3f}): {get_option_name(best.option)}, "
                     f"expected profit: {best.expected_profit:.3f}, profit variance: {profit_variance:.3f}, "
                     f"estimated sell price: {best.estimated_sell_price:.2f}, "
                     f"stop loss: {best.stop_loss:.2f}, probability: {best.probability:.3f}, "
@@ -306,6 +318,7 @@ class StrikeFinder:
         self._log_best_opportunity(
             best.option.strike, best.option.right, best.option.lastTradeDateOrContractMonth,
             best.estimated_sell_price, best.stop_loss, best.probability, best.expected_profit, best.minutes_to_expiration,
+            evaluation_dir,
         )
 
     def _finalize_candidate(self, current_candidate, options_block, target_delta, right):
@@ -394,6 +407,7 @@ class StrikeFinder:
 
         if not is_five_minutes_before_closing_time():
             self._log_best_expected_profit_option(target_delta, right)
+            self._log_best_expected_profit_option(target_delta, right, max_delta=self.max_delta[right])
 
         return self._finalize_candidate(current_candidate, options_block, target_delta, right)
 
@@ -630,9 +644,10 @@ class StrikeFinder:
         return current_candidate
 
     def _log_best_opportunity(self, strike, right, expiry, estimated_sell_price, stop_loss, probability, expected_profit,
-                              minutes_to_expiration):
-        os.makedirs(PREDICTION_EVALUATION_DIR, exist_ok=True)
-        csv_path = f"{PREDICTION_EVALUATION_DIR}/predictions_{expiry}.csv"
+                              minutes_to_expiration, evaluation_dir):
+        """Appends the opportunity to evaluation_dir/predictions_<expiry>.csv."""
+        os.makedirs(evaluation_dir, exist_ok=True)
+        csv_path = f"{evaluation_dir}/predictions_{expiry}.csv"
         now = datetime.now(new_york_timezone)
         write_header = not os.path.exists(csv_path)
         with open(csv_path, 'a', newline='') as f:
