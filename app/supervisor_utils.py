@@ -44,7 +44,7 @@ def get_user_telegram_chat_id():
 
 def send_telegram_message(chat_id, message):
     url = f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage'
-    params = {'chat_id': chat_id, 'text': message}
+    params = {'chat_id': chat_id, 'text': message, "link_preview_options": '{"is_disabled": true}'}
     try:
         response = requests.get(url, params=params, timeout=10)
         if response.status_code == 200:

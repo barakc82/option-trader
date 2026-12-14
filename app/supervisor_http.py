@@ -1,6 +1,8 @@
 """Small HTTP server run inside the supervisor process, on a background thread.
 
-GET /set-ready-to-authenticate records that the user is ready to authenticate;
+GET /api/set-ready-to-authenticate shows a page with an "I'm ready" button; the POST that
+button sends records that the user is ready to authenticate (a bare GET never does, since
+link previews and crawlers fetch URLs with GET);
 is_ready_to_authenticate() / clear_ready_to_authenticate() expose that flag to the
 supervisor's (synchronous) monitor loop. The server only listens on localhost - in the
 container, nginx forwards /set-ready-to-authenticate on port 8080 to it.
@@ -18,7 +20,7 @@ SET_READY_TO_AUTHENTICATE_PATH = "/api/set-ready-to-authenticate"
 
 _ready_to_authenticate = threading.Event()
 
-html = """
+_page_template = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -26,6 +28,17 @@ html = """
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Authentication Request</title>
     <style>
+        button {
+            font-size: 18px;
+            padding: 14px 32px;
+            margin-top: 8px;
+            border: none;
+            border-radius: 10px;
+            background: #2563eb;
+            color: white;
+            cursor: pointer;
+        }
+
         body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",
                          sans-serif;
@@ -65,17 +78,29 @@ html = """
 </head>
 <body>
     <div class="card">
-        <div class="checkmark">&#10003;</div>
-        <h2>Request received!</h2>
-        <p>
-            You are ready to authenticate. 
-            An Interactive Brokers authentication notification should appear on your phone shortly.
-        </p>
-        <p>You can safely close this page.</p>
+        {card}
     </div>
 </body>
 </html>
 """
+
+# GET only shows this button: link previews, scanners and crawlers fetch the URL with GET,
+# so only the POST the button sends counts as the user being ready.
+confirm_html = _page_template.replace("{card}", f"""
+        <h2>Ready to authenticate?</h2>
+        <p>Press the button when you have your phone at hand.</p>
+        <form method="post" action="{SET_READY_TO_AUTHENTICATE_PATH}">
+            <button type="submit">I'm ready</button>
+        </form>""")
+
+received_html = _page_template.replace("{card}", """
+        <div class="checkmark">&#10003;</div>
+        <h2>Request received!</h2>
+        <p>
+            You are ready to authenticate.
+            An Interactive Brokers authentication notification should appear on your phone shortly.
+        </p>
+        <p>You can safely close this page.</p>""")
 
 def is_ready_to_authenticate():
     return _ready_to_authenticate.is_set()
@@ -86,11 +111,25 @@ def clear_ready_to_authenticate():
 
 
 class _SupervisorRequestHandler(BaseHTTPRequestHandler):
+    def _is_set_ready_path(self):
+        return urlsplit(self.path).path.rstrip('/') == SET_READY_TO_AUTHENTICATE_PATH
+
     def do_GET(self):
-        if urlsplit(self.path).path.rstrip('/') == SET_READY_TO_AUTHENTICATE_PATH:
+        if self._is_set_ready_path():
+            logger.info(f"Showing the ready-to-authenticate page (User-Agent: {self.headers.get('User-Agent')})")
+            self._respond(200, confirm_html)
+        else:
+            self._respond(404, "Not found")
+
+    def do_POST(self):
+        # Read and discard the (empty) form body so the connection stays clean.
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        if self._is_set_ready_path():
             _ready_to_authenticate.set()
-            logger.info("Received set-ready-to-authenticate request")
-            self._respond(200, html)
+            logger.info(f"Received set-ready-to-authenticate request (User-Agent: {self.headers.get('User-Agent')})")
+            self._respond(200, received_html)
         else:
             self._respond(404, "Not found")
 
