@@ -36,7 +36,7 @@ from .logistic_survival import select_logistic_recommended
 from .regress_max_ask import CV_FOLDS, CV_RANDOM_STATE, GROUP_COLUMN, TARGET_COLUMN
 from .survival_scoring import (
     CREDIT_COLUMN, STOP_COLUMN, clip_probabilities, compute_survival_label, make_fold_splits, max_feature_count,
-    trade_weight,
+    tested_rows, trade_weight,
 )
 
 logger = logging.getLogger(__name__)
@@ -111,6 +111,7 @@ def search_knn_candidates(X: pd.DataFrame, ctx: pd.DataFrame, feature_names: lis
     # here only when this search runs on its own.
     if fold_splits is None:
         fold_splits = make_fold_splits(ctx, cv)
+    tested = tested_rows(fold_splits)
 
     ratios = max_ask_ratio(ctx)
     k_all = stop_multiple(ctx[STOP_COLUMN], ctx[CREDIT_COLUMN])
@@ -142,8 +143,8 @@ def search_knn_candidates(X: pd.DataFrame, ctx: pd.DataFrame, feature_names: lis
                     w_fold = weight[test_idx] if score_method.needs_weight else None
                     fold_scores.append(score_method.compute(p_clipped, y_survived[test_idx], w_fold))
 
-                w_full = weight if score_method.needs_weight else None
-                score = score_method.compute(oof_p, y_survived, w_full)
+                w_tested = weight[tested] if score_method.needs_weight else None
+                score = score_method.compute(oof_p[tested], y_survived[tested], w_tested)
                 results.append(CandidateResult(TRANSFORM_NAME, subset, None, score, fold_scores,
                                                n_neighbors=n_neighbors))
                 if score < best_score:

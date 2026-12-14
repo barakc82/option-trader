@@ -1,4 +1,5 @@
-"""Exhaustive best-subset feature selection via GroupKFold CV, plus the
+"""Exhaustive best-subset feature selection via walk-forward CV (expanding
+window, grouped by expiration -- survival_scoring.walk_forward_splits), plus the
 pluggable SCORE_FN family used to judge candidate subsets.
 
 Three scoring methods are registered in SCORE_METHODS:
@@ -22,9 +23,9 @@ Three scoring methods are registered in SCORE_METHODS:
     counting equally.
 
 search_best_subset_with_distribution implements the logloss-family search:
-for each candidate feature subset, ONE inner GroupKFold pass produces
+for each candidate feature subset, ONE pass over the walk-forward folds produces
 per-fold training residuals and OOF point predictions (identical cost to
-the RSS path's cross_val_predict); if the active score method needs a
+the RSS path's fold loop); if the active score method needs a
 residual distribution, BOTH "normal" and "empirical" variants are derived
 cheaply from those same per-fold residuals (fitting a residual distribution
 is O(n), not another regression fit) -- so the (subset x distribution) axis
@@ -43,13 +44,12 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LinearRegression
-from sklearn.model_selection import GroupKFold, cross_val_predict
 
-from .regress_max_ask import CV_FOLDS, CV_RANDOM_STATE
+from .regress_max_ask import CV_FOLDS
 from .survival_scoring import (
     CREDIT_COLUMN, EPS, GROUP_COLUMN, RESIDUAL_DISTRIBUTIONS, STOP_COLUMN, TARGET_COLUMN,
     clip_probabilities, compute_survival_label, logloss, make_fold_splits, make_linear_regression, max_feature_count,
-    trade_weight,
+    tested_rows, trade_weight, walk_forward_splits,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,23 +70,25 @@ SCORE_FN = rss_score
 def best_subset_for_target(X: pd.DataFrame, y: pd.Series, groups: pd.Series, feature_names: list[str],
                             score_fn=SCORE_FN, cv: int = CV_FOLDS,
                             max_features: int | None = None) -> tuple[list[str], float, np.ndarray]:
-    """Exhaustive best-subset selection via GroupKFold CV, scored by
-    score_fn on y's own scale. Mirrors regress_max_ask.py's
-    select_best_subset exactly, generalized to take y and score_fn as
-    inputs (that function hardcodes RSS on the raw target and is left
-    unmodified).
+    """Exhaustive best-subset selection via walk-forward CV with an expanding
+    window over `groups` (see survival_scoring.walk_forward_splits), scored
+    by score_fn on y's own scale over the rows some fold tests on.
+    Generalizes regress_max_ask.py's select_best_subset to take y and
+    score_fn as inputs (that function hardcodes RSS on the raw target and is
+    left unmodified).
 
     Whatever (X, y, groups) this is called with is treated as the entire
     universe of fittable data -- callers that want a nested, nothing-leaks
     subset search need only restrict X/y/groups to a training fold before
-    calling this; nothing in this function's own GroupKFold usage
-    distinguishes an "outer" call from a "nested inner" one.
+    calling this.
 
-    Returns (best_subset, best_score, oof_predictions_for_best_subset).
+    Returns (best_subset, best_score, oof_predictions_for_best_subset). The
+    OOF predictions are NaN for the rows of the first walk-forward block,
+    which no fold tests on.
     """
-    n_splits = max(2, min(cv, groups.nunique()))
     logger.info(f"  Number of trade days: {groups.nunique()}, number of samples: {X.shape[0]}")
-    group_kfold = GroupKFold(n_splits=n_splits, shuffle=True, random_state=CV_RANDOM_STATE)
+    fold_splits = walk_forward_splits(groups, cv)
+    tested = tested_rows(fold_splits)
 
     best_subset, best_score, best_oof_pred = [], np.inf, None
     y_arr = y.to_numpy()
@@ -95,8 +97,12 @@ def best_subset_for_target(X: pd.DataFrame, y: pd.Series, groups: pd.Series, fea
         logger.info(f"    Working on size {size}")
         for subset in itertools.combinations(feature_names, size):
             subset = list(subset)
-            y_pred = cross_val_predict(LinearRegression(), X[subset], y, cv=group_kfold, groups=groups)
-            score = score_fn(y_arr, y_pred)
+            X_subset = X[subset].to_numpy()
+            y_pred = np.full(len(X), np.nan)
+            for train_idx, test_idx in fold_splits:
+                lr = LinearRegression().fit(X_subset[train_idx], y_arr[train_idx])
+                y_pred[test_idx] = lr.predict(X_subset[test_idx])
+            score = score_fn(y_arr[tested], y_pred[tested])
             if score < best_score:
                 best_subset, best_score, best_oof_pred = subset, score, y_pred
                 logger.info(f"    Number of features: {len(subset)}, best score: {score:.4f}, features: {subset}")
@@ -152,7 +158,7 @@ MAX_STALE_SIZES = 4
 # rather than in select_probability_model.py, because both of those modules
 # need it and select_probability_model.py imports both of them -- defining
 # it there would create a circular import.
-SEARCH_TIME_BUDGET_SEC = 7200
+SEARCH_TIME_BUDGET_SEC = 3600
 
 
 @dataclass
@@ -197,6 +203,7 @@ def search_best_subset_with_distribution(X: pd.DataFrame, ctx: pd.DataFrame, tra
     # here only when this search runs on its own.
     if fold_splits is None:
             fold_splits = make_fold_splits(ctx, cv)
+    tested = tested_rows(fold_splits)
 
     distribution_kinds = list(RESIDUAL_DISTRIBUTIONS) if score_method.needs_distribution else [None]
 
@@ -224,7 +231,7 @@ def search_best_subset_with_distribution(X: pd.DataFrame, ctx: pd.DataFrame, tra
                 fold_train_residuals.append(y_transformed[train_idx] - mu_train)
 
             if not score_method.needs_distribution:
-                score = score_method.compute(y_transformed, oof_mu)
+                score = score_method.compute(y_transformed[tested], oof_mu[tested])
                 fold_scores = [score_method.compute(y_transformed[test_idx], oof_mu[test_idx])
                                for _, test_idx in fold_splits]
                 results.append(CandidateResult(transform_name, subset, None, score, fold_scores))
@@ -244,8 +251,8 @@ def search_best_subset_with_distribution(X: pd.DataFrame, ctx: pd.DataFrame, tra
                     p_clipped, _ = clip_probabilities(p_raw)
                     oof_p[test_idx] = p_clipped
 
-                w_full = weight if score_method.needs_weight else None
-                score = score_method.compute(oof_p, y_survived, w_full)
+                w_tested = weight[tested] if score_method.needs_weight else None
+                score = score_method.compute(oof_p[tested], y_survived[tested], w_tested)
                 fold_scores = []
                 for _, test_idx in fold_splits:
                     w_fold = weight[test_idx] if score_method.needs_weight else None

@@ -48,7 +48,8 @@ from sklearn.preprocessing import StandardScaler
 from .best_subset import MAX_STALE_SIZES, SEARCH_TIME_BUDGET_SEC, CandidateResult, ScoreMethod
 from .regress_max_ask import CV_FOLDS, CV_RANDOM_STATE, GROUP_COLUMN
 from .survival_scoring import (CREDIT_COLUMN, STOP_COLUMN, TARGET_COLUMN, clip_probabilities,
-                               compute_survival_label, make_fold_splits, max_feature_count, trade_weight)
+                               compute_survival_label, make_fold_splits, max_feature_count, tested_rows,
+                               trade_weight)
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +185,7 @@ def replicate_for_training(X: pd.DataFrame, ctx: pd.DataFrame, feature_names: li
     """One row per (trade, grid point). Returns (X_rep, y_survived_rep,
     weight_rep, groups_rep). X_rep carries feature_names plus LOG_K_COLUMN
     (and any _apply_feature_engineering additions). groups_rep repeats each
-    trade's session date across its replicates, so a GroupKFold split by
+    trade's session date across its replicates, so a split grouped by
     session date -- never by replicate index -- keeps every replicate of a
     trade, and every trade from a session date, on the same side."""
     n_trades = len(X)
@@ -390,6 +391,7 @@ def search_logistic_candidates(X: pd.DataFrame, ctx: pd.DataFrame, feature_names
     # here only when this search runs on its own.
     if fold_splits is None:
         fold_splits = make_fold_splits(ctx, cv)
+    tested = tested_rows(fold_splits)
 
     k_grid = build_k_grid(k_grid_config)
     searchable_features = _feature_columns(feature_names)
@@ -440,8 +442,8 @@ def search_logistic_candidates(X: pd.DataFrame, ctx: pd.DataFrame, feature_names
                     w_fold = weight_trades[test_idx] if score_method.needs_weight else None
                     fold_scores.append(score_method.compute(p_clipped, y_survived_trades[test_idx], w_fold))
 
-                w_full = weight_trades if score_method.needs_weight else None
-                score = score_method.compute(oof_p, y_survived_trades, w_full)
+                w_tested = weight_trades[tested] if score_method.needs_weight else None
+                score = score_method.compute(oof_p[tested], y_survived_trades[tested], w_tested)
                 candidate = CandidateResult(
                     TRANSFORM_NAME, subset, None, score, fold_scores,
                     log_k_coef=float(np.mean(fold_log_k_coef)), max_abs_coef=float(np.mean(fold_max_abs_coef)),

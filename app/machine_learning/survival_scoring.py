@@ -19,9 +19,9 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 from sklearn.linear_model import LinearRegression
-from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
+from sklearn.model_selection import TimeSeriesSplit
 
-from .regress_max_ask import CV_RANDOM_STATE, GROUP_COLUMN, TARGET_COLUMN
+from .regress_max_ask import GROUP_COLUMN, TARGET_COLUMN
 
 logger = logging.getLogger(__name__)
 
@@ -105,33 +105,80 @@ def compute_survival_label(ctx: pd.DataFrame, max_ask_col: str = TARGET_COLUMN, 
 # Cross-validation folds
 # ---------------------------------------------------------------------------
 
-# How the trading days are split into CV folds by make_fold_splits:
-#   True  -- StratifiedGroupKFold: each day still stays in one fold, but the days are
-#            assigned so every fold gets about the same share of stop-loss-hit rows.
-#            Removes the fold-score spread (and so the SE) that comes only from bad
-#            days happening to bunch into one fold.
-#   False -- GroupKFold: days are assigned to folds at random (the previous behaviour).
-# select_probability_model's --fold-strategy flag overrides it for a run.
-STRATIFY_FOLDS = True
+def walk_forward_splits(groups: pd.Series, cv: int) -> list:
+    """Walk-forward (train_idx, test_idx) splits with an expanding window, grouped by
+    `groups` (the expiration date, which sorts chronologically). The distinct groups are
+    ordered and cut into n_splits + 1 consecutive blocks; fold i tests on block i + 1 and
+    trains on every block before it, so a model is never scored on an expiration older
+    than any it was fitted on, and an expiration never straddles train and test.
+    n_splits is cv, capped at the number of groups minus one and at least 1.
+    The first block is only ever trained on, so its rows get no out-of-fold prediction
+    (see tested_rows)."""
+    group_values = np.asarray(groups)
+    unique_groups = np.sort(pd.unique(group_values))
+    if len(unique_groups) < 2:
+        raise ValueError(f"Walk-forward validation needs at least 2 distinct groups, got {len(unique_groups)}")
+    n_splits = max(1, min(cv, len(unique_groups) - 1))
+    splits = []
+    for train_group_idx, test_group_idx in TimeSeriesSplit(n_splits=n_splits).split(unique_groups):
+        is_train = np.isin(group_values, unique_groups[train_group_idx])
+        is_test = np.isin(group_values, unique_groups[test_group_idx])
+        splits.append((np.flatnonzero(is_train), np.flatnonzero(is_test)))
+    return splits
+
+
+def tested_rows(fold_splits: list) -> np.ndarray:
+    """Sorted indices of the rows some fold tests on -- the only rows with an
+    out-of-fold prediction under walk-forward validation, so pooled scores are
+    computed over these alone."""
+    return np.sort(np.concatenate([test_idx for _, test_idx in fold_splits]))
 
 
 def make_fold_splits(ctx: pd.DataFrame, cv: int) -> list:
-    """The (train_idx, test_idx) CV splits every survival search uses, grouped by
-    GROUP_COLUMN (a trading day never straddles folds) and, when STRATIFY_FOLDS is set,
-    stratified on the stop-loss-hit label. n_splits is cv, capped at the number of
-    trading days and at least 2."""
-    groups = ctx[GROUP_COLUMN]
-    n_splits = max(2, min(cv, groups.nunique()))
-    is_hit = (compute_survival_label(ctx) == 0).astype(int)
-    if STRATIFY_FOLDS:
-        splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=CV_RANDOM_STATE)
-    else:
-        splitter = GroupKFold(n_splits=n_splits, shuffle=True, random_state=CV_RANDOM_STATE)
-    splits = list(splitter.split(np.zeros(len(ctx)), is_hit, groups=groups))
-    hits_per_fold = [int(is_hit[test_idx].sum()) for _, test_idx in splits]
-    logger.info(f"    {'Stratified' if STRATIFY_FOLDS else 'Unstratified'} folds: stop-loss-hit rows per fold "
-          f"{hits_per_fold}, rows per fold {[len(test_idx) for _, test_idx in splits]}")
+    """The (train_idx, test_idx) CV splits every survival search uses: walk-forward with
+    an expanding window over GROUP_COLUMN (see walk_forward_splits)."""
+    splits = walk_forward_splits(ctx[GROUP_COLUMN], cv)
+    log_fold_table(ctx, splits)
     return splits
+
+
+def log_fold_table(ctx: pd.DataFrame, fold_splits: list) -> None:
+    """Logs a table of the walk-forward folds: for the training and test side of each
+    fold, the expiration range, the number of trading days, rows, stop-loss-hit rows and
+    days with a stop-loss hit; followed by the never-tested first block."""
+    group_values = ctx[GROUP_COLUMN].to_numpy()
+    is_hit = compute_survival_label(ctx) == 0
+
+    def describe(idx: np.ndarray) -> list:
+        days = group_values[idx]
+        hits = is_hit[idx]
+        return [f"{days.min()}-{days.max()}", len(np.unique(days)), len(idx), int(hits.sum()),
+                len(np.unique(days[hits])), f"{hits.mean():.1%}"]
+
+    headers = ["Fold", "Train expirations", "Days", "Rows", "Hits", "Hit days", "Hit rate",
+               "Test expirations", "Days", "Rows", "Hits", "Hit days", "Hit rate"]
+    rows = [[str(fold_idx), *map(str, describe(train_idx)), *map(str, describe(test_idx))]
+            for fold_idx, (train_idx, test_idx) in enumerate(fold_splits)]
+    widths = [max(len(header), *(len(row[i]) for row in rows)) for i, header in enumerate(headers)]
+
+    def format_row(cells: list) -> str:
+        return " | ".join(cell.rjust(width) for cell, width in zip(cells, widths))
+
+    logger.info(f"    Walk-forward folds (expanding window, grouped by {GROUP_COLUMN}; "
+                f"Hits = stop-loss-hit rows, Hit days = days with a stop-loss hit):")
+    logger.info(f"    {format_row(headers)}")
+    logger.info(f"    {'-+-'.join('-' * width for width in widths)}")
+    for row in rows:
+        logger.info(f"    {format_row(row)}")
+
+    tested = tested_rows(fold_splits)
+    untested = np.setdiff1d(np.arange(len(ctx)), tested)
+    if len(untested):
+        never_tested = describe(untested)
+        logger.info(f"    Training-only first block: {never_tested[0]} ({never_tested[1]} days, {never_tested[2]} rows, "
+                    f"{never_tested[3]} hits) -- excluded from the pooled scores")
+    logger.info(f"    Pooled scores use {len(tested)}/{len(ctx)} rows "
+                f"({len(np.unique(group_values[tested]))}/{len(np.unique(group_values))} days)")
 
 
 # ---------------------------------------------------------------------------

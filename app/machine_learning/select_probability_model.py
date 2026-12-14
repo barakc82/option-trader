@@ -125,7 +125,9 @@ def _select_best_model_rss(df: pd.DataFrame, right: str, score_method: ScoreMeth
             max_features=max_features,
         )
         oof_pred_raw = transform["inverse"](oof_pred_transformed, extra_arr)
-        dollar_space_score = score_method.compute(y_raw.to_numpy(), oof_pred_raw)
+        # Walk-forward leaves the first block of expirations without an OOF prediction.
+        tested = ~np.isnan(oof_pred_raw)
+        dollar_space_score = score_method.compute(y_raw.to_numpy()[tested], oof_pred_raw[tested])
         candidates[method_name] = {
             "best_subset": best_subset,
             "within_method_score": within_method_score,
@@ -509,11 +511,7 @@ def main(argv=None):
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--score-method", choices=sorted(SCORE_METHODS), default=DEFAULT_SCORE_METHOD_NAME)
-    parser.add_argument("--fold-strategy", choices=["stratified", "group"],
-                        default="stratified" if survival_scoring.STRATIFY_FOLDS else "group",
-                        help="stratified: balance stop-loss-hit rows across CV folds; group: random day folds")
     args = parser.parse_args(argv)
-    survival_scoring.STRATIFY_FOLDS = args.fold_strategy == "stratified"
 
     df = pre_processing.main()
     stored_classifiers = load_stored_classifiers()

@@ -181,7 +181,6 @@ Run with docker/update_model.ps1 (fetch data -> select model -> install),
 or directly from the repo root:
     .venv/Scripts/python.exe -m app.machine_learning.select_probability_model
 Options: --score-method {weighted_logloss (default), logloss, rss}
-         --fold-strategy {stratified (default), group}
 Everything is logged both to the console and to logs/model_selection.log
 (overwritten on each run, with timestamps).
 
@@ -318,16 +317,18 @@ expected-profit formula needs.
 
 3.6 Cross-validation
 --------------------
-  - 5 folds (CV_FOLDS), grouped by trading day (expiration): all rows of one
-    day are always on the same side of the split, so same-day correlation
-    cannot leak from training to test.
-  - Stratified by default (StratifiedGroupKFold): days are assigned so each
-    fold gets about the same share of stop-loss-hit rows. With random
-    day assignment (--fold-strategy group, plain GroupKFold), a few bad days
-    landing in one fold inflated the fold-to-fold spread and so the
-    standard error. The fold sizes and hits per fold are logged.
-  - Deterministic: fixed random state (CV_RANDOM_STATE), so two runs on the
-    same data give the same folds.
+  - Walk-forward validation with an expanding window, grouped by trading
+    day (expiration): all rows of one day are always on the same side of
+    the split, so same-day correlation cannot leak from training to test.
+  - The days are sorted by date and cut into CV_FOLDS + 1 consecutive
+    blocks. Fold i tests on block i + 1 and trains on every earlier block,
+    so a model is never scored on days older than those it was fitted on.
+    Each fold's date range, size and stop-loss-hit rows are logged.
+  - The first block is only ever trained on, so its rows have no
+    out-of-fold prediction; pooled scores are computed over the tested
+    rows only (survival_scoring.tested_rows).
+  - Deterministic: no randomness, so two runs on the same data give the
+    same folds.
   - The folds are built once per right (survival_scoring.make_fold_splits)
     and passed to every method, so all candidates are scored on identical
     splits and their scores can be compared pair by pair.

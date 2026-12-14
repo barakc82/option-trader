@@ -41,7 +41,7 @@ from .logistic_survival import (
     replicate_for_training, select_logistic_recommended, trade_weight,
 )
 from .regress_max_ask import CV_FOLDS, CV_RANDOM_STATE, GROUP_COLUMN
-from .survival_scoring import clip_probabilities, compute_survival_label, make_fold_splits, max_feature_count
+from .survival_scoring import clip_probabilities, compute_survival_label, make_fold_splits, max_feature_count, tested_rows
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +161,7 @@ def search_xgboost_candidates(X: pd.DataFrame, ctx: pd.DataFrame, feature_names:
     # here only when this search runs on its own.
     if fold_splits is None:
         fold_splits = make_fold_splits(ctx, cv)
+    tested = tested_rows(fold_splits)
 
     k_grid = build_k_grid()
 
@@ -203,8 +204,8 @@ def search_xgboost_candidates(X: pd.DataFrame, ctx: pd.DataFrame, feature_names:
                     w_fold = weight_trades[test_idx] if score_method.needs_weight else None
                     fold_scores.append(score_method.compute(p_clipped, y_survived_trades[test_idx], w_fold))
 
-                w_full = weight_trades if score_method.needs_weight else None
-                score = score_method.compute(oof_p, y_survived_trades, w_full)
+                w_tested = weight_trades[tested] if score_method.needs_weight else None
+                score = score_method.compute(oof_p[tested], y_survived_trades[tested], w_tested)
                 results.append(CandidateResult(TRANSFORM_NAME, subset, None, score, fold_scores,
                                                 reg_lambda=reg_lambda))
                 if score < best_score:
