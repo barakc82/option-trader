@@ -1,0 +1,399 @@
+OPTION TRADER - PROBABILITIES: HOW THEY ARE PREDICTED, USED AND REPORTED
+========================================================================
+
+This file follows one number through the whole project: the probability
+that a sold option's ask never reaches its stop loss before expiration.
+APP_OVERVIEW.txt (section 3) has the full history of the model search;
+this file covers the whole life of the probability, from training to the
+dashboard.
+
+Contents
+  1. The quantity being predicted
+  2. Where the training data comes from
+  3. Training and selecting the model (offline)
+  4. Deploying the model
+  5. Predicting in the live app (Predictor)
+  6. Calibration corrections
+  7. How the probability is used
+  8. How the probability is reported
+  9. Evaluating predictions in production (PredictionsEvaluator)
+ 10. Offline diagnostics
+ 11. Known gaps and inconsistencies
+ 12. File map
+
+
+1. THE QUANTITY BEING PREDICTED
+-------------------------------
+For an option about to be sold at estimated_sell_price, with stop loss
+    stop_loss = estimated_sell_price + stop_loss_per_option
+(rounded to a valid tick by LimitAdjuster), the model estimates
+
+    p = P(survive) = P(max_ask < stop_loss)
+
+where max_ask is the highest ask the option reaches between now and its
+expiration. A tie (max_ask == stop_loss) counts as a hit. The single
+definition of the label is survival_scoring.compute_survival_label
+(is_stop_loss_hit is its complement).
+
+In the code this p is called "out_of_the_money_probability" (Predictor,
+PositionInitialState, the dashboard's "OTM Probability" column) and
+"probability" (prediction-evaluation files). Despite the name, it is not
+the probability of expiring out of the money. It is the probability of
+never touching the stop loss. One model is trained per right (C and P).
+
+
+2. WHERE THE TRAINING DATA COMES FROM
+-------------------------------------
+Each training row is a PositionInitialState (utilities/ib_utils.py): the
+option's features when it was sold or sampled, plus its outcome (max_ask):
+  - Real sales (is_executed = 1), recorded by OpportunityExplorer.
+  - Random samples (is_executed = 0), recorded by OptionSampler at random
+    deltas and random stop distances, to cover more of the feature space.
+After expiration, PositionsManager._log_close_event appends the row to
+cache/close_events.csv. docker/fetch_options_data.ps1 copies that file to
+machine_learning/data/options_data.csv for training.
+
+The predicted probability is NOT written to close_events.csv. Training
+only uses the features and max_ask.
+
+
+3. TRAINING AND SELECTING THE MODEL (OFFLINE)
+---------------------------------------------
+Entry point:
+    .venv/Scripts/python.exe -m app.machine_learning.select_probability_model
+or docker/update_model.ps1, which fetches the data, runs the selection and
+installs the result. The log goes to logs/model_selection.log.
+
+Steps (details in APP_OVERVIEW.txt 3.2-3.9):
+  a) Pre-processing (pre_processing.py) adds max_delta and three
+     market-regime features computed from earlier days' stop-loss hits:
+     stop_loss_hit_on_previous_day, stop_loss_hits_in_past_7_days and
+     consecutive_stop_loss_hit_days.
+  b) The candidate features are regress_max_ask.CANDIDATE_FEATURE_COLUMNS.
+  c) Four model families compete. Each one ends up producing P(survive):
+       - Linear regression of max_ask (raw / log / log_ratio target),
+         turned into a probability by a residual distribution (normal or
+         empirical): P(prediction + residual < transformed stop).
+         Class: survival_scoring.TransformedResidualClassifier.
+       - Logistic regression on a grid of stop multiples, with
+         log_k = log(stop / sell_price) as a feature.
+         Class: LogisticSurvivalClassifier.
+       - XGBoost on the same grid, with a monotone constraint on log_k.
+         Class: XgboostSurvivalClassifier.
+       - k-nearest neighbours: the Laplace-smoothed share of similar past
+         trades whose max_ask / sell_price stayed below this trade's k.
+         Class: KnnSurvivalClassifier.
+  d) Scoring: out-of-fold log loss of P(survive), optionally weighted by
+     minutes to expiration. The default is weighted_logloss. All current
+     weight ranges are empty, so it equals plain logloss for now.
+     Probabilities are clipped to [EPS, 1 - EPS], with EPS = 1e-6.
+  e) Cross-validation: walk-forward with an expanding window, grouped by
+     expiration day. The days are cut into CV_FOLDS + 1 consecutive blocks;
+     each fold trains on the earlier blocks and tests on the next one. The
+     first block is never tested.
+  f) Feature selection: best-subset search per method. The number of
+     features is capped at one per 10 days that had a stop-loss hit.
+  g) Winner: the one-standard-error rule. Among the candidates within one
+     SE of the best score, the one with the fewest features wins.
+  h) The winner is refitted on all rows of its right and compared with the
+     stored model, and the log says whether it changed.
+
+
+4. DEPLOYING THE MODEL
+----------------------
+  - Both rights are saved together in
+    machine_learning/model/best_probability_model.pkl, as
+    {"C": classifier, "P": classifier}.
+  - Every classifier has the same interface:
+        classifier(X_new, threshold) -> (probabilities, y_hat)
+        classifier.get_feature_subset() -> the columns it reads
+    Here threshold is the stop loss in dollars. y_hat is a predicted
+    max_ask in dollars for the regression models, a median-neighbour
+    estimate for kNN, and NaN for logistic and XGBoost.
+  - docker/install_probability_classifier.ps1 copies the file into the
+    container (${APP_DIR}/machine_learning/model/).
+  - Predictor loads it from ./machine_learning/model/best_probability_model.pkl.
+    Before each prediction it checks the file's modification time and
+    reloads the file if it changed, so a new model takes effect without a
+    restart.
+
+
+5. PREDICTING IN THE LIVE APP (Predictor, app/predictor.py)
+-----------------------------------------------------------
+Predictor is a singleton.
+predict_out_of_the_money_probability(option, right, estimated_sell_price,
+stop_loss_per_option, the four deltas, gamma, vega, theta,
+minutes_to_expiration, atm_iv, contract_iv, distance_to_strike_pct,
+should_use_calibration=False):
+
+  1. Reloads the model if the pickle changed. If no classifier exists for
+     the right, it returns None.
+  2. Builds the feature row: estimated_sell_price, bid/ask/last/model
+     delta, max_delta (the largest of the four), gamma, vega, theta,
+     minutes_to_expiration, atm_iv, contract_iv, distance_to_strike_pct.
+  3. If any feature the classifier needs is missing or NaN, it logs a
+     warning and returns None.
+  4. stop_loss = estimated_sell_price + stop_loss_per_option, rounded to
+     market tick rules once LimitAdjuster is ready.
+  5. Calls the classifier. If the call raises, it returns NaN.
+  6. If should_use_calibration is set, it returns the calibrated
+     probability (section 6). Otherwise it returns the raw one. Both
+     values are logged.
+
+Return values: a float in [1e-6, 1 - 1e-6], None (no model or missing
+feature) or NaN (the classifier call failed).
+
+
+6. CALIBRATION CORRECTIONS
+--------------------------
+Purpose: lower the model's probability when production results show it
+was over-confident.
+
+Source: the last row of each right in the aggregated bucket files written
+by PredictionsEvaluator (section 9), one file per time window:
+    cache/prediction_evaluation/unlimited/percentage_buckets/<window>/
+        aggregated_probability_buckets.csv
+    window = all | early_trade | very_early_trade
+The corrections are loaded at startup and reloaded every time
+PredictionsEvaluator processes a new expiration.
+
+The rule, per bucket [lower, upper):
+    if observed_survival_rate < lower:
+        correction = (lower + upper) / 2 - observed_survival_rate
+    else (or the bucket is empty):
+        correction = 0
+Applied as  p_calibrated = max(0, p - correction of p's bucket).
+The upper edge 1.0 belongs to the last bucket.
+
+Choosing the window by the current New York time:
+    16:00-16:05            very_early_trade
+    16:05-16:15            early_trade
+    any other time         all
+If the chosen window has no corrections for the right, the all window is
+used. If that has none either, the probability is not changed.
+
+The correction only ever lowers p. It protects against over-confidence,
+not under-confidence.
+
+Calibration is used in exactly one place: StrikeFinder's
+get_max_expected_profit_option, which chooses the strike for an ML sale.
+Every other caller gets the raw probability.
+
+
+7. HOW THE PROBABILITY IS USED
+------------------------------
+7.1 Expected profit (utilities/ib_utils.calculate_expected_profit)
+    expected_profit = p * estimated_sell_price
+                      - (1 - p) * stop_loss_per_option
+    The result is None when p is None, and NaN when p is NaN.
+
+7.2 Choosing the strike for an ML sale (the only trading decision p drives)
+    - OpportunityExplorer.find_call_candidate / find_put_candidate check
+      PositionsManager.get_available_ml_slots_count(right). That count is
+      {call,put}_ml_slot_count from config/option_trader_config.json,
+      minus the ML-derived contracts already held (ml_derived_count per
+      position).
+    - If a slot is free, StrikeFinder.get_max_expected_profit_option scans
+      the fetched block of strikes. _find_max_expected_profit_option skips
+      options that:
+        * have a max delta above {call,put}_max_delta, or no delta at all,
+        * have a stop_loss_per_option below their sell price,
+        * would make net worth negative after the worst-case market move,
+        * have no prediction (p is None).
+      Among the rest it picks the highest expected profit computed with
+      the CALIBRATED p, and only if that expected profit is > 0.
+    - If nothing qualifies, it falls back to the regular rule (the highest
+      delta below the target delta), and the sale is not ML-derived.
+    - An ML-derived sale is marked is_ml_derived, its target_delta is
+      stored as 0, and it occupies an ML slot until it is closed. Its
+      pending sell order is checked against max_delta instead of the
+      target delta (PendingTradesManager). The price level it sets is
+      flagged as ML ("(ML)" on the dashboard and in the candidate log).
+
+7.3 No other decisions
+    The probability is also computed for regular sales, random samples
+    and positions reloaded from cache, but only to record and display it.
+    The regular strike choice, stop losses, sizing and buy-backs don't use
+    it.
+
+
+8. HOW THE PROBABILITY IS REPORTED
+----------------------------------
+8.1 Application log (logs of the trading app)
+    - Predictor: every prediction, "Probability that max ask stays below
+      <stop> for <option>: <p> ...", with the raw and calibrated values
+      when calibration is applied, plus the predicted max ask.
+    - StrikeFinder: the winner of each expected-profit scan, with
+      "calibrated probability" when calibration was applied.
+    - StrikeFinder._log_best_expected_profit_option: the best option of
+      the scanned block, with its profit variance:
+          Var = p * sell^2 + (1 - p) * stop_loss_per_option^2 - E^2
+    - The classifiers log their own call details (log_k / k range, share
+      of clipped probabilities).
+    - The calibration corrections are logged per bucket whenever they are
+      loaded.
+
+8.2 Stored with each position / sample (PositionInitialState)
+    out_of_the_money_probability and expected_profit are computed when the
+    position is sold (OpportunityExplorer) or sampled (OptionSampler).
+    They are always uncalibrated, including for ML sales, whose strike was
+    chosen with the calibrated value. StateUpdater writes them, rounded to
+    3 decimals, into the cached state and the dashboard snapshot:
+        state['position_initial_states'] and state['random_states'].
+    The cached state does not keep the probability. After a restart,
+    PositionsManager and OptionSampler recompute it from the cached
+    features with the model that is installed at that moment.
+
+8.3 Dashboard (frontend/, state-view component)
+    - The position-initial-state and random-sample tables show the
+      "OTM Probability" and "Expected Profit" columns.
+    - The positions table shows the ML-derived count of each position.
+    - The last call/put price levels carry an " (ML)" suffix when they came
+      from the ML path.
+
+8.4 Prediction log for evaluation
+    While looking for a regular (non-ML) candidate, and not in the last
+    five minutes before 16:00 New York, StrikeFinder logs the best
+    expected-profit option of the scanned block. That option is the one
+    with the highest expected profit among options with max delta up to
+    9 x target delta, using the UNCALIBRATED p and skipping the net-worth
+    check. It is appended to
+        cache/prediction_evaluation/unlimited/predictions_<expiry>.csv
+    (tab-separated) with the columns datetime, israel_time, strike, right,
+    estimated_sell_price, stop_loss, probability (3 decimals),
+    expected_profit, minutes_to_expiration.
+    These records are hypothetical best opportunities. They are not
+    necessarily trades that were made.
+
+
+9. EVALUATING PREDICTIONS IN PRODUCTION (PredictionsEvaluator)
+--------------------------------------------------------------
+Runs every 5 minutes, over two folders under cache/prediction_evaluation/:
+  unlimited/  StrikeFinder's best option up to 9 x target delta
+  limited/    StrikeFinder's best option up to {call,put}_max_delta
+Each folder is processed on its own and gets its own copy of every result
+file below. Only the unlimited folder feeds the calibration (section 6).
+Each predictions_<expiry>.csv is processed once its expiration's regular
+session has ended (16:00 New York):
+
+  1. The records are grouped by (strike, right). Historical TRADES bars
+     (1-min or 5-min, outside regular hours included) are fetched once per
+     option, covering the oldest record through expiration.
+  2. For each record: max_high is the highest bar high from the record's
+     time onward, hit_stop_loss = max_high >= stop_loss, and
+     realized_profit = sell_price - stop_loss if the stop was hit,
+     otherwise sell_price.
+  3. Each record is assigned to its time windows:
+         all               every record
+         early_trade       16:00-16:15 or 20:15-22:15 New York
+         very_early_trade  16:00-16:05 New York
+  4. The results are written to the file's own folder (unlimited/ or
+     limited/), split by right:
+       prediction_averages.csv
+           per expiration and right: the average expected profit, the
+           average realized profit, and their difference.
+       percentage_buckets/<window>/probability_buckets.csv
+           per expiration, right and bucket (0-70%, 70-80%, 80-90%,
+           90-100%; BUCKET_LOWER_BOUNDS): the record count and the share
+           that did not hit the stop.
+       percentage_buckets/<window>/aggregated_probability_buckets.csv
+           one row per expiration and right with each bucket's survival
+           rate pooled over every day so far, plus "distance": how far
+           the buckets' rates fall outside their own ranges, summed.
+           These are the rows the calibration reads (section 6).
+       predictions.csv
+           every processed record, with expiration_date and hit_stop_loss
+           added. This one file holds the whole history.
+       quantiles/<window>/quantiles_3.csv, quantiles_4.csv
+           recomputed from all of predictions.csv after every expiration.
+           For each right, the evaluated predictions are sorted by p and
+           split into 3 or 4 groups of equal size; equal probabilities
+           never straddle groups. Each group gets its p range, mean
+           predicted p, observed survival rate, hits and count.
+  5. The day's predictions_<expiry>.csv is deleted, and Predictor reloads
+     its calibration corrections.
+
+Rebuilding: utilities/rebuild_prediction_evaluation.py regenerates all of
+these files from predictions.csv alone (into next_generation/), for
+example after a layout change. A file with an outdated header is no longer
+appended to. An error is logged until it is rebuilt.
+
+
+10. OFFLINE DIAGNOSTICS
+-----------------------
+All of these run against options_data.csv with the shipped model. All of
+them are in-sample, so they are optimistic.
+  - app/machine_learning/utilities/plot_calibration_deciles.py
+        predicted P(survive) versus the actual survival rate, by decile,
+        with Wilson 95% intervals.
+  - app/machine_learning/plot_zero_target_delta_calibration.py
+        the same for trades with target_delta == 0 (the ML-derived sales),
+        in the buckets 0-70/70-80/80-90/90-95/95-100%.
+        Output: machine_learning/data/zero_target_delta_calibration.png.
+        Uses raw, uncalibrated probabilities.
+  - app/machine_learning/utilities/plot_model_scores.py
+        the scores of all candidates from a selection run
+        (machine_learning/data/model_scores_{C,P}.png).
+
+
+11. KNOWN GAPS AND INCONSISTENCIES
+----------------------------------
+  a) Regime features are not supplied live. The selection may pick
+     stop_loss_hit_on_previous_day, stop_loss_hits_in_past_7_days or
+     consecutive_stop_loss_hit_days, but Predictor's feature row does not
+     contain them. If a deployed classifier needs one of them, every live
+     prediction for that right returns None. In that case:
+       - the ML path finds no option and always falls back,
+       - nothing is logged for evaluation,
+       - the dashboard probabilities are blank.
+     The warning in the log reads "... is NaN".
+     The local model of 2026-12-12 is not affected: it uses only
+     estimated_sell_price (kNN for C, XGBoost for P).
+  b) Different label definitions. The training label uses max_ask (from
+     live quotes or historical ASK data). The production evaluation uses
+     the highs of historical TRADES bars. Trades can print above or below
+     the ask, and illiquid options may have no trades at all, so the two
+     don't measure exactly the same event.
+  c) The evaluated population differs from the traded one. The evaluation
+     records are the best option with max delta up to 9 x target delta,
+     using raw p and no net-worth check. ML sales use the configured
+     max_delta, the net-worth check and calibrated p. The calibration
+     learned from the first group is applied to the second.
+  d) Feedback. The evaluation logs raw (uncalibrated) p, so a correction
+     never feeds back into its own measurement. This is the intended
+     behaviour, and it settles the open question in APP_OVERVIEW.txt 3.11.
+  e) Window mismatch. The evaluator counts 20:15-22:15 as early_trade, but
+     Predictor uses the early_trade corrections only during 16:05-16:15.
+  f) The 0-70% bucket can never be corrected: its lower edge is 0, and the
+     observed rate cannot fall below 0.
+  g) The stored and displayed probability is the raw value, also for ML
+     sales, and it is recomputed with the current model after a restart.
+     So the dashboard may show a value other than the one that drove the
+     decision.
+  h) The minutes-to-expiration weights are inactive, because every range
+     has min > max. As a result, weighted_logloss equals logloss.
+  i) Rounding. The logged probability has 3 decimals, so the quantile
+     groups can contain many ties.
+
+
+12. FILE MAP
+------------
+  app/predictor.py                       live prediction and calibration
+  app/strike_finder.py                   ML strike choice, evaluation log
+  app/opportunity_explorer.py            ML slots, p stored with each sale
+  app/option_sampler.py                  p stored with each random sample
+  app/positions_manager.py               ML slot count, close_events.csv,
+                                         p recomputed after a restart
+  app/pending_trades_manager.py          max-delta check for ML sells
+  app/state_updater.py                   p and expected profit sent to the
+                                         dashboard
+  app/predictions_evaluator.py           production evaluation files
+  utilities/ib_utils.py                  calculate_expected_profit,
+                                         PositionInitialState
+  utilities/rebuild_prediction_evaluation.py   rebuild evaluation files
+  app/machine_learning/                  model selection (section 3)
+  machine_learning/model/best_probability_model.pkl   the deployed model
+  cache/prediction_evaluation/unlimited/           evaluation outputs (in container)
+  frontend/src/app/components/state-view/   dashboard tables
+  docker/update_model.ps1, fetch_options_data.ps1,
+  install_probability_classifier.ps1     data -> model -> container
