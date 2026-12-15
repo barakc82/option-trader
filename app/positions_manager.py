@@ -345,10 +345,8 @@ class PositionsManager:
 
         if trade.order.action.upper() == 'BUY':
             position_data.ml_derived_count -= min(fill.execution.shares, position_data.ml_derived_count)
-            if self.get_available_ml_slots_count(trade.contract.right) == 0:
-                self._cancel_ml_order_enablers()
 
-    def _cancel_ml_order_enablers(self):
+    def notify_ml_derived_option_sell_submitted(self):
         """Cancels every open trade whose OrderData has is_ml_order_enabler set."""
         for open_trade in self.trading_bot.get_open_trades():
             order_data = order_id_to_order_data.get(open_trade.order.orderId)
@@ -363,6 +361,7 @@ class PositionsManager:
 
     def on_filled(self, trade):
         position_initial_state = self.trading_bot.req_id_to_order_metadata.get(trade.order.orderId)
+        order_data = order_id_to_order_data.get(trade.order.orderId, None)
         logger.info(f"Trade filled: {get_option_name(trade.contract)} {trade.order.action}, position initial state: {position_initial_state}")
         if trade.order.action.upper() == 'SELL' and position_initial_state is not None:
             self.add_position_entry(position_initial_state, trade)
@@ -376,7 +375,7 @@ class PositionsManager:
             logger.error(f"Could not find position initial state entry for order ID {trade.order.orderId}, here is what we have:")
             for order_id, entry in self.trading_bot.req_id_to_order_metadata.items():
                 logger.info(f"Order ID {order_id} ==> {entry}")
-        if trade.order.orderId in order_id_to_order_data and "Margin" in order_id_to_order_data[trade.order.orderId].comment:
+        if order_data and "Margin" in order_data.comment:
             opportunity_explorer = OpportunityExplorer()
             opportunity_explorer.notify_margin_lock_resolution_attempted()
 

@@ -394,8 +394,10 @@ class OpportunityExplorer:
             order_id_to_order_data[result.trade.order.orderId] = OrderData(comment=comment)
             logger.info(f"Submitted sell option of {get_option_name(option)}, order ID: {result.trade.order.orderId}, "
                         f"target delta: {target_delta:.3f}")
-            if self.price_levels_manager.is_last_option_ml_derived[option.right]:
+            if position_initial_state.is_ml_derived:
                 self.pending_trades_manager.notify_ml_derived_option_sell_submitted(option)
+                from .positions_manager import PositionsManager  # local import: positions_manager imports this module
+                PositionsManager().notify_ml_derived_option_sell_submitted()
         elif result.required_initial_margin:
             missing_sum = abs(result.required_initial_margin - result.initial_margin_after)
             self.report_candidate_log_entry(option.right,
@@ -587,9 +589,10 @@ class OpportunityExplorer:
 
     async def try_to_reduce_initial_margin_for_call_options(self, call_option_to_be_sold, required_initial_margin,
                                                             initial_margin_after_sell, call_options):
-        if self.price_levels_manager.last_option_price['C'] < MINIMAL_SELL_PRICE_FOR_GENERAL_MARGIN_REDUCTION:
+        last_option_price = self.price_levels_manager.get_last_option_price('C')
+        if last_option_price < MINIMAL_SELL_PRICE_FOR_GENERAL_MARGIN_REDUCTION:
             logger.info(
-                f"Will not try to reduce initial margin for call options since the price level of call options is {self.price_levels_manager.last_option_price['C']} while the minimal sell price to close is {MINIMAL_SELL_PRICE_FOR_GENERAL_MARGIN_REDUCTION}")
+                f"Will not try to reduce initial margin for call options since the price level of call options is {last_option_price} while the minimal sell price to close is {MINIMAL_SELL_PRICE_FOR_GENERAL_MARGIN_REDUCTION}")
             return FAILED
 
         positions = self.trading_bot.get_short_options()
@@ -631,13 +634,13 @@ class OpportunityExplorer:
 
         logger.info(
             f"try_to_reduce_initial_margin_for_call_options, required initial margin: {required_initial_margin}, initial margin after sell: {initial_margin_after_sell:.0f}, "
-            f"initial margin change due to buy: {initial_margin_change:.0f}, option to be sold: {get_option_name(call_option_to_be_sold)}, option to buy: {get_option_name(available_cheap_call_option)}, missing sum: {missing_sum:.0f}, required number of units = {required_number_of_units}, last call price: {self.price_levels_manager.last_option_price['C']}")
+            f"initial margin change due to buy: {initial_margin_change:.0f}, option to be sold: {get_option_name(call_option_to_be_sold)}, option to buy: {get_option_name(available_cheap_call_option)}, missing sum: {missing_sum:.0f}, required number of units = {required_number_of_units}, last call price: {last_option_price}")
 
         if required_number_of_units < 0:
             logger.error(f"The required number of units is {required_number_of_units}")
             return FAILED
 
-        if self.price_levels_manager.last_option_price['C'] * 0.4 > 0.07 * required_number_of_units + 0.02:
+        if last_option_price * 0.4 > 0.07 * required_number_of_units + 0.02:
             logger.info(
                 f"Buying {required_number_of_units} units of {get_option_name(available_cheap_call_option)} would relax the required initial margin")
             trade = self.trading_bot.buy_low_cost(available_cheap_call_option, required_number_of_units)
@@ -648,7 +651,7 @@ class OpportunityExplorer:
             return SUCCESS
 
         logger.info(
-            f"Will not buy {get_option_name(available_cheap_call_option)} since the potential sell price is too low ({self.price_levels_manager.last_option_price['C']})")
+            f"Will not buy {get_option_name(available_cheap_call_option)} since the potential sell price is too low ({last_option_price})")
         return FAILED
 
     def calculate_required_level(self, required_number_of_units):
@@ -657,9 +660,11 @@ class OpportunityExplorer:
 
     async def try_to_reduce_initial_margin_for_put_options(self, put_option_to_be_sold, required_initial_margin,
                                                            initial_margin_after_sell, put_options):
-        if self.price_levels_manager.last_option_price['P'] < MINIMAL_SELL_PRICE_FOR_GENERAL_MARGIN_REDUCTION:
+
+        last_option_price = self.price_levels_manager.get_last_option_price('P')
+        if last_option_price < MINIMAL_SELL_PRICE_FOR_GENERAL_MARGIN_REDUCTION:
             logger.info(
-                f"Will not try to reduce initial margin for put options since the price level of put options is {self.price_levels_manager.last_option_price['P']} while the minimal sell price to close is {MINIMAL_SELL_PRICE_FOR_GENERAL_MARGIN_REDUCTION}")
+                f"Will not try to reduce initial margin for put options since the price level of put options is {last_option_price} while the minimal sell price to close is {MINIMAL_SELL_PRICE_FOR_GENERAL_MARGIN_REDUCTION}")
             return FAILED
 
         strike_finder = StrikeFinder()
@@ -697,15 +702,16 @@ class OpportunityExplorer:
         }
         self.last_put_margin_reduction_record_time = time.time()
 
+        #self.add_candidate_progress_entry('P', f"")
         logger.info(
             f"try_to_reduce_initial_margin_for_put_options, required initial margin: {required_initial_margin:.0f}, initial margin after sell: {initial_margin_after_sell:.0f}, "
-            f"initial margin change due to buy: {initial_margin_change:.0f}, option to be sold: {get_option_name(put_option_to_be_sold)}, option to buy: {get_option_name(available_cheap_put_option)}, missing sum: {missing_sum:.0f}, required number of units = {required_number_of_units}, last put price: {self.price_levels_manager.last_option_price['P']}")
+            f"initial margin change due to buy: {initial_margin_change:.0f}, option to be sold: {get_option_name(put_option_to_be_sold)}, option to buy: {get_option_name(available_cheap_put_option)}, missing sum: {missing_sum:.0f}, required number of units = {required_number_of_units}, last put price: {last_option_price}")
 
         if required_number_of_units < 0:
             logger.error(f"The required number of units is {required_number_of_units}")
             return FAILED
 
-        if self.price_levels_manager.last_option_price['P'] * 0.4 > 0.07 * required_number_of_units + 0.02:
+        if last_option_price * 0.4 > 0.07 * required_number_of_units + 0.02:
             logger.info(
                 f"Buying {required_number_of_units} units of {get_option_name(available_cheap_put_option)} would relax the required initial margin")
             trade = self.trading_bot.buy_low_cost(available_cheap_put_option, required_number_of_units)
@@ -715,7 +721,7 @@ class OpportunityExplorer:
             return SUCCESS
 
         logger.info(
-            f"Will not buy {get_option_name(available_cheap_put_option)} since the potential sell price is too low ({self.price_levels_manager.last_option_price['P']})")
+            f"Will not buy {get_option_name(available_cheap_put_option)} since the potential sell price is too low ({last_option_price})")
         return FAILED
 
     async def try_to_resolve_margin_lock(self, candidate_option, missing_sum, minority_fraction):
