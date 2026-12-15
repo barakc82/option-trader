@@ -167,8 +167,8 @@ def draw_panel(ax, table: pd.DataFrame, title: str):
 def main():
     # Only trades recorded on this date or later are considered; earlier ones are ignored.
     # None considers every trade. E.g. starting_from = date(2026, 11, 1)
-    #starting_from = None
-    starting_from = date(2026, 11, 30)
+    starting_from = None
+    #starting_from = date(2026, 11, 28)
 
     predictions = load_zero_target_delta_predictions(starting_from)
     if predictions.empty:
