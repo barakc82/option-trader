@@ -346,15 +346,17 @@ class PositionsManager:
         if trade.order.action.upper() == 'BUY':
             position_data.ml_derived_count -= min(fill.execution.shares, position_data.ml_derived_count)
 
-    def notify_ml_derived_option_sell_submitted(self):
-        """Cancels every open trade whose OrderData has is_ml_order_enabler set."""
+    def notify_ml_derived_option_sell_submitted(self, right):
+        """Cancels every open trade of the given right ('C' or 'P') whose OrderData has is_ml_order_enabler set."""
         for open_trade in self.trading_bot.get_open_trades():
+            if open_trade.contract.right != right:
+                continue
             order_data = order_id_to_order_data.get(open_trade.order.orderId)
             if not order_data or not order_data.is_ml_order_enabler:
                 continue
             if open_trade.orderStatus.status == OrderStatus.PendingCancel:
                 continue
-            logger.info(f"No ML slots are available, cancelling the ML order enabler "
+            logger.info(f"An ML-derived {right} option sell was submitted, cancelling the ML order enabler "
                         f"{open_trade.order.action} of {get_option_name(open_trade.contract)} "
                         f"(order ID {open_trade.order.orderId})")
             self.trading_bot.cancel_trade(open_trade)

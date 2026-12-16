@@ -397,7 +397,7 @@ class OpportunityExplorer:
             if position_initial_state.is_ml_derived:
                 self.pending_trades_manager.notify_ml_derived_option_sell_submitted(option)
                 from .positions_manager import PositionsManager  # local import: positions_manager imports this module
-                PositionsManager().notify_ml_derived_option_sell_submitted()
+                PositionsManager().notify_ml_derived_option_sell_submitted(option.right)
         elif result.required_initial_margin:
             missing_sum = abs(result.required_initial_margin - result.initial_margin_after)
             self.report_candidate_log_entry(option.right,
