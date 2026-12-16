@@ -360,4 +360,5 @@ class OptionSampler:
         )
 
         self.collected_samples.append(random_sample)
+        logger.info(f"Collected sample {get_option_name(option)}, expiration date: {random_sample.expiry}")
         return SUCCESS
