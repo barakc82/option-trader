@@ -77,6 +77,17 @@ class StrikeFinder:
         self.middle_fetched_block[right] = options_block
         self.middle_fetched_block_last_update_time[right] = time.time()
 
+        # A middle block of a later expiration makes the cached edge block stale (it belongs to an earlier expiration)
+        edge_block = self.edge_fetched_block[right]
+        if options_block and edge_block:
+            middle_expiration = options_block[0].lastTradeDateOrContractMonth
+            edge_expiration = edge_block[0].lastTradeDateOrContractMonth
+            if middle_expiration > edge_expiration:
+                logger.info(f"The middle {right} block expires on {middle_expiration}, later than the edge block's "
+                            f"{edge_expiration}, resetting the cached edge block")
+                self.edge_fetched_block[right] = []
+                self.edge_fetched_block_last_update_time[right] = 0.0
+
     def _set_edge_fetched_block(self, right, options_block):
         self.edge_fetched_block[right] = options_block
         self.edge_fetched_block_last_update_time[right] = time.time()
